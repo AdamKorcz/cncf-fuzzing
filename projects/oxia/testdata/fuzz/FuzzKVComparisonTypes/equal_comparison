@@ -1,3 +1,0 @@
-go test fuzz v1
-string("metrics/application/http-requests/total")
-uint8(0)

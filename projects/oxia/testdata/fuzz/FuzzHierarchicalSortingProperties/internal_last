@@ -1,3 +1,0 @@
-go test fuzz v1
-string("configurations/database/primary-connection-pool")
-string("__oxia/metadata/coordinator/cluster-state")

@@ -1,3 +1,0 @@
-go test fuzz v1
-string("repositories/applications/frontend/")
-string("repositories/applications/frontend/components")

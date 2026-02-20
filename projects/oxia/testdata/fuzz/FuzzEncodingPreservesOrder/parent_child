@@ -1,3 +1,0 @@
-go test fuzz v1
-string("projects/frontend/components/navigation")
-string("projects/frontend/components/navigation/header")

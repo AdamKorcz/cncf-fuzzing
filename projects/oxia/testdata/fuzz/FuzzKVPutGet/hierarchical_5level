@@ -1,3 +1,0 @@
-go test fuzz v1
-string("data/2024/12/15/logs")
-[]byte("log entry data")

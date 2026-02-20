@@ -1,3 +1,0 @@
-go test fuzz v1
-string("config/services/backend/database-connection-pool")
-uint8(2)

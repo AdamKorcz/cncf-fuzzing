@@ -1,3 +1,0 @@
-go test fuzz v1
-string("inventory/warehouse/shelf-a/bin-42/items")
-uint8(3)

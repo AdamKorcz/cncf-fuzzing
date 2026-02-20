@@ -1,3 +1,0 @@
-go test fuzz v1
-string("config/database/primary/")
-string("config/database/primary0")

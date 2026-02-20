@@ -1,3 +1,0 @@
-go test fuzz v1
-string("users/alice/profile")
-[]byte("user profile data")

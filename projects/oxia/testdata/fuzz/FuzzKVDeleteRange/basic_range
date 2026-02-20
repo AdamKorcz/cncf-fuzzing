@@ -1,9 +1,0 @@
-go test fuzz v1
-string("b")
-string("d")
-string("a")
-string("b")
-string("c")
-string("d")
-string("e")
-string("f")

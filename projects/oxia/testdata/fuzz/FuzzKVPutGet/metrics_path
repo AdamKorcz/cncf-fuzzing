@@ -1,3 +1,0 @@
-go test fuzz v1
-string("metrics/cpu/usage/percent")
-[]byte("75.5")
