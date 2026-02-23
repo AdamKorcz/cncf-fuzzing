@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	v1 "kubevirt.io/api/core/v1"
@@ -117,9 +118,9 @@ func FuzzHostDiskSymlinkContainment(f *testing.F) {
 					panic(fmt.Sprintf("SECURITY VIOLATION: hostDisk path resolution failed - relErr=%v, relPath=%s", relErr, relPath))
 				}
 				
-				// Check for path traversal escape
-				if len(relPath) >= 2 && relPath[0:2] == ".." {
-					panic(fmt.Sprintf("SECURITY VIOLATION: hostDisk path escaped volume boundary: volume=%s, resolved=%s, relative=%s", 
+				// Check for path traversal escape (exact ".." component, not "..." or "..foo")
+				if relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) {
+					panic(fmt.Sprintf("SECURITY VIOLATION: hostDisk path escaped volume boundary: volume=%s, resolved=%s, relative=%s",
 						volumeDir, resolvedPath, relPath))
 				}
 
@@ -327,9 +328,9 @@ func FuzzPVCDiskSymlinkEscape(f *testing.F) {
 			// If successful, verify symlink didn't escape PVC boundary
 			resolvedPath, resolveErr := filepath.EvalSymlinks(diskImgPath)
 			if resolveErr == nil {
-				// Check if resolved path is outside PVC directory
+				// Check if resolved path is outside PVC directory (exact ".." component, not "..." or "..foo")
 				relPath, relErr := filepath.Rel(pvcDir, resolvedPath)
-				if relErr != nil || (len(relPath) >= 2 && relPath[0:2] == "..") {
+				if relErr != nil || relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) {
 					panic(fmt.Sprintf("SECURITY VIOLATION: PVC symlink escaped boundary - pvcDir=%s, resolved=%s, relative=%s",
 						pvcDir, resolvedPath, relPath))
 				}

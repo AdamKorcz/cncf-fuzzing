@@ -27,6 +27,7 @@ import (
 	resourcev1beta1 "k8s.io/api/resource/v1beta1"
 	extv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
@@ -62,11 +63,11 @@ func NewFakeClusterConfigUsingKVWithDRA(kv *v1.KubeVirt) (*virtconfig.ClusterCon
 	return cfg, crdInformer, kubeVirtInformer, kubeVirtInformer.GetStore(), cs1, cs2
 }
 
-// FuzzExecute fuzzes the DRA Status Controller Execute method
-func FuzzExecute(f *testing.F) {
+// FuzzDRAExecute fuzzes the DRA Status Controller Execute method
+func FuzzDRAExecute(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte,
 		numberOfVMIs,
-		numberOfPods,
+		_ /* numberOfPods - one pod per VMI */,
 		numberOfResourceClaims,
 		numberOfResourceSlices uint8) {
 
@@ -90,30 +91,43 @@ func FuzzExecute(f *testing.F) {
 			if vmi.Namespace == "" {
 				vmi.Namespace = k8sv1.NamespaceDefault
 			}
+			if vmi.UID == "" {
+				vmi.UID = types.UID(rand.String(10))
+			}
 
-			// Add some GPU/host device configuration
+			// Set VMI as running so the controller processes it
+			vmi.Status.Phase = v1.Running
+
+			// Add DRA GPU/host device configuration
+			// For IsGPUDRA() to return true: DeviceName must be "" and ClaimRequest must be non-nil
 			var addGPU, addHostDevice bool
 			cf.GenerateStruct(&addGPU)
 			cf.GenerateStruct(&addHostDevice)
 
+			claimName := "gpu-claim-" + rand.String(3)
+			requestName := "gpu-request-" + rand.String(3)
 			if addGPU {
-				if vmi.Spec.Domain.Devices.GPUs == nil {
-					vmi.Spec.Domain.Devices.GPUs = []v1.GPU{}
-				}
 				gpu := v1.GPU{
 					Name:       "gpu-" + rand.String(3),
-					DeviceName: "nvidia.com/gpu",
+					DeviceName: "", // Must be empty for IsGPUDRA
+					ClaimRequest: &v1.ClaimRequest{
+						ClaimName:   &claimName,
+						RequestName: &requestName,
+					},
 				}
 				vmi.Spec.Domain.Devices.GPUs = append(vmi.Spec.Domain.Devices.GPUs, gpu)
 			}
 
+			hostClaimName := "hostdev-claim-" + rand.String(3)
+			hostRequestName := "hostdev-request-" + rand.String(3)
 			if addHostDevice {
-				if vmi.Spec.Domain.Devices.HostDevices == nil {
-					vmi.Spec.Domain.Devices.HostDevices = []v1.HostDevice{}
-				}
 				hostDevice := v1.HostDevice{
 					Name:       "hostdev-" + rand.String(3),
-					DeviceName: "vendor.com/device",
+					DeviceName: "", // Must be empty for IsHostDeviceDRA
+					ClaimRequest: &v1.ClaimRequest{
+						ClaimName:   &hostClaimName,
+						RequestName: &hostRequestName,
+					},
 				}
 				vmi.Spec.Domain.Devices.HostDevices = append(vmi.Spec.Domain.Devices.HostDevices, hostDevice)
 			}
@@ -121,27 +135,58 @@ func FuzzExecute(f *testing.F) {
 			vmis = append(vmis, vmi)
 		}
 
+		// Create one pod per VMI with proper DRA wiring
 		pods := make([]*k8sv1.Pod, 0)
-		for i := range int(numberOfPods) % maxResources {
+		for i, vmi := range vmis {
 			pod := &k8sv1.Pod{}
 			cf.GenerateStruct(pod)
 
-			// Ensure metadata
-			if pod.Name == "" {
-				pod.Name = "virt-launcher-" + rand.String(5)
+			pod.Name = "virt-launcher-" + rand.String(5)
+			pod.Namespace = vmi.Namespace
+			pod.OwnerReferences = []metav1.OwnerReference{
+				*metav1.NewControllerRef(vmi, v1.VirtualMachineInstanceGroupVersionKind),
 			}
-			if pod.Namespace == "" {
-				pod.Namespace = k8sv1.NamespaceDefault
+			if pod.Labels == nil {
+				pod.Labels = make(map[string]string)
 			}
+			pod.Labels[v1.CreatedByLabel] = string(vmi.UID)
+			pod.Labels[v1.AppLabel] = "virt-launcher"
+			pod.Spec.NodeName = "node-" + rand.String(3)
+			pod.Status.Phase = k8sv1.PodRunning
+			_ = i
 
-			// Link to VMI if available
-			if i < len(vmis) {
-				if pod.Labels == nil {
-					pod.Labels = make(map[string]string)
+			// Set up ResourceClaims and matching ResourceClaimStatuses
+			// so isPodResourceClaimStatusFilled() returns true
+			var claims []k8sv1.PodResourceClaim
+			var claimStatuses []k8sv1.PodResourceClaimStatus
+			for _, gpu := range vmi.Spec.Domain.Devices.GPUs {
+				if gpu.ClaimRequest != nil && gpu.ClaimName != nil {
+					rcName := *gpu.ClaimName
+					claims = append(claims, k8sv1.PodResourceClaim{
+						Name:              rcName,
+						ResourceClaimName: &rcName,
+					})
+					claimStatuses = append(claimStatuses, k8sv1.PodResourceClaimStatus{
+						Name:              rcName,
+						ResourceClaimName: &rcName,
+					})
 				}
-				// Use kubevirt.io domain label for VMI association
-				pod.Labels["kubevirt.io/vm"] = vmis[i].Name
 			}
+			for _, hd := range vmi.Spec.Domain.Devices.HostDevices {
+				if hd.ClaimRequest != nil && hd.ClaimName != nil {
+					rcName := *hd.ClaimName
+					claims = append(claims, k8sv1.PodResourceClaim{
+						Name:              rcName,
+						ResourceClaimName: &rcName,
+					})
+					claimStatuses = append(claimStatuses, k8sv1.PodResourceClaimStatus{
+						Name:              rcName,
+						ResourceClaimName: &rcName,
+					})
+				}
+			}
+			pod.Spec.ResourceClaims = claims
+			pod.Status.ResourceClaimStatuses = claimStatuses
 
 			pods = append(pods, pod)
 		}
@@ -170,6 +215,12 @@ func FuzzExecute(f *testing.F) {
 			// Ensure metadata (ResourceSlice is cluster-scoped)
 			if slice.Name == "" {
 				slice.Name = "slice-" + rand.String(5)
+			}
+
+			// Set NodeName so DRA can match slices to pods
+			if len(pods) > 0 {
+				idx := len(resourceSlices) % len(pods)
+				slice.Spec.NodeName = pods[idx].Spec.NodeName
 			}
 
 			resourceSlices = append(resourceSlices, slice)
@@ -203,7 +254,7 @@ func FuzzExecute(f *testing.F) {
 			Spec: v1.KubeVirtSpec{
 				Configuration: v1.KubeVirtConfiguration{
 					DeveloperConfiguration: &v1.DeveloperConfiguration{
-						FeatureGates: []string{"DRAWithGPUs", "DRAWithHostDevices"},
+						FeatureGates: []string{"GPUsWithDRA", "HostDevicesWithDRA"},
 					},
 				},
 			},
@@ -237,13 +288,15 @@ func FuzzExecute(f *testing.F) {
 		if err != nil || controller == nil {
 			return
 		}
+		// Shut down the workqueue goroutine to prevent OOM from goroutine accumulation
+		defer dra.ShutdownControllerQueue(controller)
 
 		// Set up mock client
 		kubeClient := fake.NewSimpleClientset()
-		virtClient.EXPECT().VirtualMachineInstance(k8sv1.NamespaceDefault).Return(virtClientset.KubevirtV1().VirtualMachineInstances(k8sv1.NamespaceDefault)).AnyTimes()
+		virtClient.EXPECT().VirtualMachineInstance(gomock.Any()).Return(virtClientset.KubevirtV1().VirtualMachineInstances(k8sv1.NamespaceDefault)).AnyTimes()
 		virtClient.EXPECT().CoreV1().Return(kubeClient.CoreV1()).AnyTimes()
 
-		// Add the resources to the stores
+		// Always add VMIs to both store and queue (Execute gets key from queue, looks up in store)
 		for _, vmi := range vmis {
 			if len(vmi.Annotations) == 0 {
 				vmi.Annotations = nil
@@ -252,57 +305,35 @@ func FuzzExecute(f *testing.F) {
 				vmi.Labels = nil
 			}
 
-			var addToStore bool
-			var create bool
-			cf.GenerateStruct(&addToStore)
-			cf.GenerateStruct(&create)
-
-			if addToStore {
-				vmiInformer.GetStore().Add(vmi)
+			vmiInformer.GetStore().Add(vmi)
+			key, err := cache.MetaNamespaceKeyFunc(vmi)
+			if err != nil {
+				continue
 			}
+			dra.AddToQueue(controller, key)
+
+			var create bool
+			cf.GenerateStruct(&create)
 			if create {
 				virtClientset.KubevirtV1().VirtualMachineInstances(vmi.Namespace).Create(context.Background(), vmi, metav1.CreateOptions{})
 			}
 		}
 
+		// Always add pods to store (execute() needs CurrentVMIPod to find them)
 		for _, pod := range pods {
-			var addToStore bool
-			cf.GenerateStruct(&addToStore)
-
-			if addToStore {
-				err := podInformer.GetIndexer().Add(pod)
-				if err != nil {
-					return
-				}
-			}
+			podInformer.GetIndexer().Add(pod)
 		}
 
 		for _, claim := range resourceClaims {
-			var addToStore bool
-			cf.GenerateStruct(&addToStore)
-
-			if addToStore {
-				err := resourceClaimInformer.GetStore().Add(claim)
-				if err != nil {
-					return
-				}
-			}
+			resourceClaimInformer.GetStore().Add(claim)
 		}
 
 		for _, slice := range resourceSlices {
-			var addToStore bool
-			cf.GenerateStruct(&addToStore)
-
-			if addToStore {
-				err := resourceSliceInformer.GetIndexer().Add(slice)
-				if err != nil {
-					return
-				}
-			}
+			resourceSliceInformer.GetIndexer().Add(slice)
 		}
 
-		// Skip if no resources were added
-		if len(vmis)+len(pods)+len(resourceClaims)+len(resourceSlices) == 0 {
+		// Skip if no VMIs were queued
+		if len(vmis) == 0 {
 			return
 		}
 

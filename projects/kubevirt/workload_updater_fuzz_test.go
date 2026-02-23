@@ -16,10 +16,7 @@
 package fuzz
 
 import (
-	"context"
-	"reflect"
 	"testing"
-	"time"
 
 	gofuzzheaders "github.com/AdaLogics/go-fuzz-headers"
 	"go.uber.org/mock/gomock"
@@ -27,13 +24,12 @@ import (
 	extv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
-	"k8s.io/client-go/util/workqueue"
 
 	virtv1 "kubevirt.io/api/core/v1"
 	"kubevirt.io/client-go/kubecli"
 
-	"kubevirt.io/kubevirt/pkg/virt-config"
-	"kubevirt.io/kubevirt/pkg/virt-controller/watch/workload-updater"
+	virtconfig "kubevirt.io/kubevirt/pkg/virt-config"
+	workloadupdater "kubevirt.io/kubevirt/pkg/virt-controller/watch/workload-updater"
 	fuzztestutils "kubevirt.io/kubevirt/pkg/virt-controller/watch/testutils"
 )
 
@@ -48,7 +44,7 @@ func FuzzWorkloadUpdateController(f *testing.F) {
 			fuzztestutils.CustomVMIMigrationFuzzer(k8sv1.NamespaceDefault),
 		})
 
-		// Fuzz the KubeVirt CR
+		// Create a properly configured KubeVirt CR
 		kv := &virtv1.KubeVirt{}
 		cf.GenerateStruct(kv)
 
@@ -56,7 +52,29 @@ func FuzzWorkloadUpdateController(f *testing.F) {
 			kv.Namespace = k8sv1.NamespaceDefault
 		}
 		if kv.Name == "" {
-			return
+			kv.Name = "kubevirt"
+		}
+
+		// Set Phase to Deployed so the controller proceeds past initial checks
+		kv.Status.Phase = virtv1.KubeVirtPhaseDeployed
+
+		// Set matching deployment IDs so the controller considers it up-to-date
+		deploymentID := "test-deployment-id"
+		kv.Status.ObservedDeploymentID = deploymentID
+		kv.Status.TargetDeploymentID = deploymentID
+
+		// Set WorkloadUpdateMethods so the controller knows how to update VMIs
+		var useLiveMigrate bool
+		cf.GenerateStruct(&useLiveMigrate)
+		if useLiveMigrate {
+			kv.Spec.WorkloadUpdateStrategy.WorkloadUpdateMethods = []virtv1.WorkloadUpdateMethod{
+				virtv1.WorkloadUpdateMethodLiveMigrate,
+				virtv1.WorkloadUpdateMethodEvict,
+			}
+		} else {
+			kv.Spec.WorkloadUpdateStrategy.WorkloadUpdateMethods = []virtv1.WorkloadUpdateMethod{
+				virtv1.WorkloadUpdateMethodEvict,
+			}
 		}
 
 		// Fuzz some VMIs
@@ -67,14 +85,35 @@ func FuzzWorkloadUpdateController(f *testing.F) {
 		}
 		numVMIs = numVMIs % 10
 
-		vmis := make([]*virtv1.VirtualMachineInstance, numVMIs)
+		vmis := make([]*virtv1.VirtualMachineInstance, 0, numVMIs)
 		for i := 0; i < numVMIs; i++ {
 			vmi := &virtv1.VirtualMachineInstance{}
 			cf.GenerateStruct(vmi)
 			if vmi.Namespace == "" {
 				vmi.Namespace = kv.Namespace
 			}
-			vmis[i] = vmi
+			if vmi.Name == "" {
+				continue
+			}
+
+			// Set LauncherContainerImageVersion to mismatch the controller's "test-launcher-image"
+			// This triggers the workload update logic
+			var setMismatch bool
+			cf.GenerateStruct(&setMismatch)
+			if setMismatch {
+				vmi.Status.LauncherContainerImageVersion = "old-launcher-image"
+			}
+
+			// Set VMI as running and migratable for live migration path
+			vmi.Status.Phase = virtv1.Running
+			if useLiveMigrate {
+				vmi.Status.Conditions = append(vmi.Status.Conditions, virtv1.VirtualMachineInstanceCondition{
+					Type:   virtv1.VirtualMachineInstanceIsMigratable,
+					Status: k8sv1.ConditionTrue,
+				})
+			}
+
+			vmis = append(vmis, vmi)
 		}
 
 		// Fuzz some Pods
@@ -85,14 +124,14 @@ func FuzzWorkloadUpdateController(f *testing.F) {
 		}
 		numPods = numPods % 10
 
-		pods := make([]*k8sv1.Pod, numPods)
+		pods := make([]*k8sv1.Pod, 0, numPods)
 		for i := 0; i < numPods; i++ {
 			pod := &k8sv1.Pod{}
 			cf.GenerateStruct(pod)
 			if pod.Namespace == "" {
 				pod.Namespace = kv.Namespace
 			}
-			pods[i] = pod
+			pods = append(pods, pod)
 		}
 
 		// Fuzz some Migrations
@@ -103,7 +142,7 @@ func FuzzWorkloadUpdateController(f *testing.F) {
 		}
 		numMigrations = numMigrations % 5
 
-		migrations := make([]*virtv1.VirtualMachineInstanceMigration, numMigrations)
+		migrations := make([]*virtv1.VirtualMachineInstanceMigration, 0, numMigrations)
 		for i := 0; i < numMigrations; i++ {
 			migration := &virtv1.VirtualMachineInstanceMigration{}
 			cf.GenerateStruct(migration)
@@ -114,7 +153,7 @@ func FuzzWorkloadUpdateController(f *testing.F) {
 			if len(vmis) > 0 {
 				migration.Spec.VMIName = vmis[i%len(vmis)].Name
 			}
-			migrations[i] = migration
+			migrations = append(migrations, migration)
 		}
 
 		// Set up the mock client
@@ -132,6 +171,11 @@ func FuzzWorkloadUpdateController(f *testing.F) {
 		virtClient.EXPECT().VirtualMachineInstanceMigration(gomock.Any()).Return(migrationInterface).AnyTimes()
 		migrationInterface.EXPECT().Create(gomock.Any(), gomock.Any(), gomock.Any()).Return(&virtv1.VirtualMachineInstanceMigration{}, nil).AnyTimes()
 		migrationInterface.EXPECT().Delete(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+
+		// Mock KubeVirt interface for PatchStatus calls
+		kvInterface := kubecli.NewMockKubeVirtInterface(ctrl)
+		virtClient.EXPECT().KubeVirt(gomock.Any()).Return(kvInterface).AnyTimes()
+		kvInterface.EXPECT().PatchStatus(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(kv, nil).AnyTimes()
 
 		// Set up informers
 		vmiInformer := cache.NewSharedIndexInformer(nil, &virtv1.VirtualMachineInstance{}, 0, cache.Indexers{
@@ -189,36 +233,17 @@ func FuzzWorkloadUpdateController(f *testing.F) {
 		if err != nil {
 			return
 		}
+		// Shut down the queue when done to prevent goroutine leaks
+		defer workloadupdater.ShutdownCtrlQueue(controller)
 
-		// Use reflection to access the private queue field
-		v := reflect.ValueOf(controller).Elem()
-		queueField := v.FieldByName("queue")
-		if queueField.IsValid() && queueField.CanInterface() {
-			if queue, ok := queueField.Interface().(workqueue.TypedRateLimitingInterface[string]); ok {
-				// Create a key for the KubeVirt CR
-				key, err := cache.MetaNamespaceKeyFunc(kv)
-				if err == nil {
-					queue.Add(key)
-				}
-			}
+		// Add a key for the KubeVirt CR to the queue using the utility
+		key, err := cache.MetaNamespaceKeyFunc(kv)
+		if err != nil {
+			return
 		}
+		workloadupdater.AddToQueue(controller, key)
 
-		// Execute the reconciliation with a timeout to prevent hanging
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			_ = controller.Execute()
-		}()
-		
-		// Wait for either completion or timeout
-		select {
-		case <-done:
-			// Completed successfully
-		case <-ctx.Done():
-			// Timed out - that's OK for fuzzing
-		}
+		// Execute the reconciliation
+		_ = controller.Execute()
 	})
 }

@@ -25,7 +25,9 @@ import (
 	k8sv1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	extv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/client-go/kubernetes/fake"
 	k8sTesting "k8s.io/client-go/testing"
@@ -80,9 +82,9 @@ func NewFakeClusterConfigUsingKVConfig(kv *v1.KubeVirt) (*virtconfig.ClusterConf
 	return NewFakeClusterConfigUsingKV(kv)
 }
 
-// FuzzExecute add up to 3 resources
+// FuzzDisruptionBudgetExecute add up to 3 resources
 // to the context and then runs the controller.
-func FuzzExecute(f *testing.F) {
+func FuzzDisruptionBudgetExecute(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte,
 		numberOfVMIs,
 		numberOfVMIMigrations,
@@ -105,6 +107,21 @@ func FuzzExecute(f *testing.F) {
 			if err := cf.GenerateStruct(vmi); err != nil {
 				continue
 			}
+			if vmi.Name == "" {
+				vmi.Name = "vmi-" + rand.String(5)
+			}
+			if vmi.Namespace == "" {
+				vmi.Namespace = k8sv1.NamespaceDefault
+			}
+			if vmi.UID == "" {
+				vmi.UID = types.UID(rand.String(10))
+			}
+			// Set VMI as running and migratable for deeper code coverage
+			vmi.Status.Phase = v1.Running
+			vmi.Status.Conditions = append(vmi.Status.Conditions, v1.VirtualMachineInstanceCondition{
+				Type:   v1.VirtualMachineInstanceIsMigratable,
+				Status: corev1.ConditionTrue,
+			})
 			vmis = append(vmis, vmi)
 		}
 
@@ -123,6 +140,14 @@ func FuzzExecute(f *testing.F) {
 			if err := cf.GenerateStruct(vmiMigration); err != nil {
 				continue
 			}
+			// Link migration to a VMI
+			if len(vmis) > 0 {
+				idx := len(vmiMigrations) % len(vmis)
+				vmiMigration.Spec.VMIName = vmis[idx].Name
+				if vmiMigration.Namespace == "" {
+					vmiMigration.Namespace = vmis[idx].Namespace
+				}
+			}
 			vmiMigrations = append(vmiMigrations, vmiMigration)
 		}
 
@@ -131,6 +156,21 @@ func FuzzExecute(f *testing.F) {
 			pdb := &policyv1.PodDisruptionBudget{}
 			if err := cf.GenerateStruct(pdb); err != nil {
 				continue
+			}
+			// Link PDB to a VMI via OwnerReference (pdbsForVMI matches on Kind+Name)
+			if len(vmis) > 0 {
+				idx := len(pdbs) % len(vmis)
+				vmi := vmis[idx]
+				pdb.Namespace = vmi.Namespace
+				pdb.OwnerReferences = []metav1.OwnerReference{
+					{
+						APIVersion: v1.VirtualMachineInstanceGroupVersionKind.GroupVersion().String(),
+						Kind:       v1.VirtualMachineInstanceGroupVersionKind.Kind,
+						Name:       vmi.Name,
+						UID:        vmi.UID,
+						Controller: func() *bool { b := true; return &b }(),
+					},
+				}
 			}
 			pdbs = append(pdbs, pdb)
 		}
@@ -158,10 +198,9 @@ func FuzzExecute(f *testing.F) {
 			vmimInformer,
 			recorder,
 			virtClient)
-		// Shut down default controller queue to avoid memory leak
-		controller.Queue.ShutDown()
 		mockQueue := testutils.NewMockWorkQueue(controller.Queue)
 		controller.Queue = mockQueue
+		defer controller.Queue.ShutDown()
 
 		// Set up mock client
 		kubeClient := fake.NewSimpleClientset()
@@ -173,34 +212,39 @@ func FuzzExecute(f *testing.F) {
 			return true, nil, nil
 		})
 
-		// Add the resources to the context
+		// Add resources to stores
+		// The disruption budget controller processes VMI keys - execute() looks up VMIs
 		for _, vmi := range vmis {
 			key, err := virtController.KeyFunc(vmi)
 			if err != nil {
 				continue
 			}
-			controller.Queue.Add(key)
-			vmiSource.Add(vmi)
+			controller.Queue.Add(key) // Only VMI keys in the queue
+			vmiInformer.GetStore().Add(vmi)
 		}
 		for _, vmiMigration := range vmiMigrations {
-			err := vmimInformer.GetIndexer().Add(vmiMigration)
-			if err != nil {
-				return
-			}
+			vmimInformer.GetIndexer().Add(vmiMigration)
 		}
-		for _, pod := range pods {
-			err := podInformer.GetIndexer().Add(pod)
-			if err != nil {
-				return
+		// Add pods linked to VMIs for controller correlation
+		for i, pod := range pods {
+			if i < len(vmis) {
+				vmi := vmis[i]
+				pod.Namespace = vmi.Namespace
+				pod.OwnerReferences = []metav1.OwnerReference{
+					*metav1.NewControllerRef(vmi, v1.VirtualMachineInstanceGroupVersionKind),
+				}
+				if pod.Labels == nil {
+					pod.Labels = make(map[string]string)
+				}
+				pod.Labels[v1.CreatedByLabel] = string(vmi.UID)
+				pod.Labels[v1.AppLabel] = "virt-launcher"
+				pod.Status.Phase = k8sv1.PodRunning
 			}
+			podInformer.GetIndexer().Add(pod)
 		}
+		// PDBs go in the store only (not the queue - controller expects VMI keys)
 		for _, pdb := range pdbs {
-			key, err := virtController.KeyFunc(pdb)
-			if err != nil {
-				continue
-			}
-			controller.Queue.Add(key)
-			pdbSource.Add(pdb)
+			pdbInformer.GetIndexer().Add(pdb)
 		}
 		if controller.Queue.Len() == 0 {
 			return

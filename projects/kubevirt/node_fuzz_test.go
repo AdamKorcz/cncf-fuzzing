@@ -19,6 +19,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	k8sv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/client-go/kubernetes/fake"
 	k8sTesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/record"
@@ -34,8 +36,6 @@ import (
 	"kubevirt.io/client-go/kubecli"
 	kubevirtfake "kubevirt.io/client-go/kubevirt/fake"
 	"kubevirt.io/client-go/log"
-
-	kvcontroller "kubevirt.io/kubevirt/pkg/controller"
 
 	gofuzzheaders "github.com/AdaLogics/go-fuzz-headers"
 
@@ -48,9 +48,9 @@ var (
 	maxResources = 10
 )
 
-// FuzzExecute add up to 10 nodes and vmis
+// FuzzNodeExecute add up to 10 nodes and vmis
 // to the context and then runs the controller.
-func FuzzExecute(f *testing.F) {
+func FuzzNodeExecute(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte, numberOfVMs, numberOfVMI uint8) {
 		// Create go-fuzz-headers consumer with custom functions
 		cf := gofuzzheaders.NewConsumer(data)
@@ -60,13 +60,41 @@ func FuzzExecute(f *testing.F) {
 			fuzztestutils.CustomVMIFuzzer(k8sv1.NamespaceDefault),
 		})
 
-		// Create nodes and vmis
+		// Create nodes with heartbeat annotations and schedulable labels
 		nodes := make([]*k8sv1.Node, 0)
 		for _ = range int(numberOfVMs) % maxResources {
 			node := &k8sv1.Node{}
 			if err := cf.GenerateStruct(node); err != nil {
 				continue
 			}
+			if node.Name == "" {
+				node.Name = "node-" + rand.String(5)
+			}
+
+			// Set heartbeat annotation - the controller checks this to determine responsiveness
+			if node.Annotations == nil {
+				node.Annotations = make(map[string]string)
+			}
+			var makeUnresponsive bool
+			cf.GenerateStruct(&makeUnresponsive)
+			if makeUnresponsive {
+				// Old timestamp - node will be considered unresponsive (>5min ago)
+				oldTime := metav1.NewTime(time.Now().Add(-10 * time.Minute))
+				heartbeat, _ := json.Marshal(oldTime)
+				node.Annotations[virtv1.VirtHandlerHeartbeat] = string(heartbeat)
+			} else {
+				// Recent timestamp - node is responsive
+				now := metav1.Now()
+				heartbeat, _ := json.Marshal(now)
+				node.Annotations[virtv1.VirtHandlerHeartbeat] = string(heartbeat)
+			}
+
+			// Set schedulable label
+			if node.Labels == nil {
+				node.Labels = make(map[string]string)
+			}
+			node.Labels[virtv1.NodeSchedulable] = "true"
+
 			nodes = append(nodes, node)
 		}
 
@@ -76,13 +104,22 @@ func FuzzExecute(f *testing.F) {
 			if err := cf.GenerateStruct(vmi); err != nil {
 				continue
 			}
-			
-			// Assign VMI to one of the nodes if available
-			if len(nodes) > 0 && vmi.Status.NodeName == "" {
+			if vmi.Name == "" {
+				vmi.Name = "vmi-" + rand.String(5)
+			}
+			if vmi.Namespace == "" {
+				vmi.Namespace = k8sv1.NamespaceDefault
+			}
+
+			// Assign VMI to one of the nodes so the controller can correlate them
+			if len(nodes) > 0 {
 				nodeIdx := len(vmis) % len(nodes)
 				vmi.Status.NodeName = nodes[nodeIdx].Name
 			}
-			
+
+			// Set a running phase so the controller considers it active
+			vmi.Status.Phase = virtv1.Running
+
 			vmis = append(vmis, vmi)
 		}
 		// There is no point in continuing
@@ -113,11 +150,10 @@ func FuzzExecute(f *testing.F) {
 
 		controller, _ := nodecontroller.NewController(virtClient, nodeInformer, vmiInformer, recorder)
 
-		// We need to shut down the queue to avoid excessive memory usage
-		controller.Queue.ShutDown()
 		// Wrap our workqueue to have a way to detect when we are done processing updates
 		mockQueue := testutils.NewMockWorkQueue(controller.Queue)
 		controller.Queue = mockQueue
+		defer controller.Queue.ShutDown()
 
 		nodecontroller.SetRecheckInternal(controller, 10*time.Millisecond)
 
@@ -135,25 +171,19 @@ func FuzzExecute(f *testing.F) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		// Add the resources to the context
+		// Add resources to both stores and queue
 		for _, node := range nodes {
-			key, err := kvcontroller.KeyFunc(node)
-			if err != nil {
-				continue
-			}
-			controller.Queue.Add(key)
+			nodeInformer.GetStore().Add(node)
+			// Node controller queues node names as keys
+			controller.Queue.Add(node.Name)
 		}
 		for _, vmi := range vmis {
-			// Either add a VMI to the queue or create it
-			var addToQueue bool
-			var create bool
-			cf.GenerateStruct(&addToQueue)
-			cf.GenerateStruct(&create)
-			if addToQueue {
+			vmiInformer.GetStore().Add(vmi)
+			// Also create VMIs in the fake client for patch/update operations
+			fakeVirtClient.KubevirtV1().VirtualMachineInstances(vmi.Namespace).Create(ctx, vmi, metav1.CreateOptions{})
+			// Queue the node name for this VMI so the controller checks it
+			if vmi.Status.NodeName != "" {
 				controller.Queue.Add(vmi.Status.NodeName)
-			}
-			if create {
-				fakeVirtClient.KubevirtV1().VirtualMachineInstances(vmi.Namespace).Create(ctx, vmi, metav1.CreateOptions{})
 			}
 		}
 

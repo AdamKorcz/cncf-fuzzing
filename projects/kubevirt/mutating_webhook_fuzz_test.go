@@ -24,22 +24,26 @@ import (
 
 	"go.uber.org/mock/gomock"
 	admissionv1 "k8s.io/api/admission/v1"
+	k8sv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"kubevirt.io/client-go/kubecli"
 	"kubevirt.io/client-go/kubevirt/fake"
+	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
 
-	virtconfig "kubevirt.io/kubevirt/pkg/virt-config"
+	v1 "kubevirt.io/api/core/v1"
+	"kubevirt.io/kubevirt/pkg/testutils"
+	"kubevirt.io/kubevirt/pkg/virt-api/webhooks"
 )
 
 func FuzzWebhookMutators(f *testing.F) {
 	// Add seed to kickstart fuzzing
 	f.Add([]byte(`{"apiVersion":"v1","kind":"VirtualMachine","metadata":{"name":"test-vm"}}`), uint8(0))
-	
+
 	f.Fuzz(func(t *testing.T, rawObject []byte, admitterType uint8) {
 		// Don't fuzz the AdmissionRequest structure itself - it's too complex for gofuzz
 		// Instead, fuzz only the Object.Raw field which contains the actual resource
-		
+
 		// Create a well-formed AdmissionRequest with only the object being fuzzed
 		ar := &admissionv1.AdmissionReview{
 			TypeMeta: metav1.TypeMeta{
@@ -78,16 +82,29 @@ func FuzzWebhookMutators(f *testing.F) {
 		virtClient := kubecli.NewMockKubevirtClient(ctrl)
 		virtClient.EXPECT().GeneratedKubeVirtClient().Return(fake.NewSimpleClientset()).AnyTimes()
 
-		// Create a fuzzed cluster config
-		clusterConfig := &virtconfig.ClusterConfig{}
+		// Create proper cluster config with non-nil DeveloperConfiguration
+		clusterConfig, _, _ := testutils.NewFakeClusterConfigUsingKVConfig(&v1.KubeVirtConfiguration{
+			DeveloperConfiguration: &v1.DeveloperConfiguration{},
+		})
+		kubeVirtServiceAccounts := webhooks.KubeVirtServiceAccounts("kubevirt")
 
-		switch int(admitterType) % 3 {
+		// Create fake informers for handlers that need them
+		informers := &webhooks.Informers{}
+		informers.VMIPresetInformer, _ = testutils.NewFakeInformerFor(&v1.VirtualMachineInstancePreset{})
+		informers.VMRestoreInformer, _ = testutils.NewFakeInformerFor(&v1.VirtualMachineInstancePreset{})
+		informers.VMBackupInformer, _ = testutils.NewFakeInformerFor(&v1.VirtualMachineInstancePreset{})
+		informers.DataSourceInformer, _ = testutils.NewFakeInformerFor(&cdiv1.DataSource{})
+		informers.NamespaceInformer, _ = testutils.NewFakeInformerFor(&k8sv1.Namespace{})
+
+		switch int(admitterType) % 4 {
 		case 0:
 			ServeVMs(resp, req, clusterConfig, virtClient)
 		case 1:
 			ServeMigrationCreate(resp, req)
 		case 2:
 			ServeClones(resp, req)
+		case 3:
+			ServeVMIs(resp, req, clusterConfig, informers, kubeVirtServiceAccounts)
 		}
 	})
 }

@@ -41,6 +41,9 @@ mkdir -p pkg/host-disk/fuzz
 mkdir -p pkg/virt-api/webhooks/fuzz
 mkdir -p pkg/virt-api/webhooks/mutating-webhook
 mkdir -p pkg/virt-api/webhooks/validating-webhook
+mkdir -p pkg/instancetype/apply/fuzz
+mkdir -p pkg/virt-api/rest/fuzz
+mkdir -p pkg/virt-controller/services/fuzz
 
 # Copy helper files
 cp "$CNCF_KUBEVIRT/fuzz_helpers.go" pkg/virt-controller/watch/testutils/fuzz_helpers.go
@@ -57,6 +60,8 @@ cp "$CNCF_KUBEVIRT/pool_util.go" pkg/virt-controller/watch/pool/util.go
 cp "$CNCF_KUBEVIRT/vm_updatereactor.go" pkg/virt-controller/watch/vm/updatereactor.go
 cp "$CNCF_KUBEVIRT/vm_patchreactor.go" pkg/virt-controller/watch/vm/patchreactor.go
 cp "$CNCF_KUBEVIRT/node_util.go" pkg/virt-controller/watch/node/util.go
+cp "$CNCF_KUBEVIRT/dra_util.go" pkg/virt-controller/watch/dra/util.go
+cp "$CNCF_KUBEVIRT/workloadupdate_util.go" pkg/virt-controller/watch/workload-updater/util.go
 
 # Copy virt-controller fuzzers
 cp "$CNCF_KUBEVIRT/pool_fuzz_test.go" pkg/virt-controller/watch/pool/fuzz/fuzz_test.go
@@ -89,6 +94,11 @@ cp "$CNCF_KUBEVIRT/validating_webhook_fuzz_test.go" pkg/virt-api/webhooks/valida
 # Using go-fuzz-headers version for better performance
 cp "$CNCF_KUBEVIRT/fuzz_admitter_gofuzzheaders_test.go" pkg/virt-api/webhooks/fuzz/fuzz_test.go
 
+# Copy new high-coverage fuzzers
+cp "$CNCF_KUBEVIRT/instancetype_fuzz_test.go" pkg/instancetype/apply/fuzz/fuzz_test.go
+cp "$CNCF_KUBEVIRT/subresource_fuzz_test.go" pkg/virt-api/rest/fuzz/fuzz_test.go
+cp "$CNCF_KUBEVIRT/template_service_fuzz_test.go" pkg/virt-controller/services/fuzz/fuzz_test.go
+
 # Just need to remove the conflicting test suite file
 rm -f pkg/virt-api/webhooks/fuzz/fuzz_suite_test.go
 
@@ -114,23 +124,26 @@ rm -f pkg/virt-controller/watch/drain/evacuation/fuzz/fuzz_suite_test.go
 rm -f pkg/virt-controller/watch/drain/disruptionbudget/fuzz/fuzz_suite_test.go
 rm -f pkg/virt-operator/resource/apply/fuzz/fuzz_suite_test.go
 rm -f pkg/virt-operator/resource/generate/install/fuzz/fuzz_suite_test.go
+rm -f pkg/instancetype/apply/fuzz/fuzz_suite_test.go
+rm -f pkg/virt-api/rest/fuzz/fuzz_suite_test.go
+rm -f pkg/virt-controller/services/fuzz/fuzz_suite_test.go
 
 # Add go-fuzz-headers replace directive
 go mod edit -replace=github.com/AdaLogics/go-fuzz-headers=$SRC/go-fuzz-headers
 go mod tidy
 
 # Build virt-controller fuzzers
-compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-controller/watch/pool/fuzz FuzzExecute FuzzPoolExecute
-compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-controller/watch/vm/fuzz FuzzExecute FuzzVMExecute
-compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-controller/watch/vmi/fuzz FuzzExecute FuzzVMIExecute
-compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-controller/watch/node/fuzz FuzzExecute FuzzNodeExecute
-compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-controller/watch/migration/fuzz FuzzExecute FuzzMigrationExecute
+compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-controller/watch/pool/fuzz FuzzPoolExecute FuzzPoolExecute
+compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-controller/watch/vm/fuzz FuzzVMExecute FuzzVMExecute
+compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-controller/watch/vmi/fuzz FuzzVMIExecute FuzzVMIExecute
+compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-controller/watch/node/fuzz FuzzNodeExecute FuzzNodeExecute
+compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-controller/watch/migration/fuzz FuzzMigrationExecute FuzzMigrationExecute
 compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-controller/watch/clone/fuzz FuzzVMCloneController FuzzVMCloneController
-compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-controller/watch/dra/fuzz FuzzExecute FuzzDRAExecute
+compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-controller/watch/dra/fuzz FuzzDRAExecute FuzzDRAExecute
 compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-controller/watch/replicaset/fuzz FuzzReplicaSetController FuzzReplicaSetController
 compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-controller/watch/workload-updater/fuzz FuzzWorkloadUpdateController FuzzWorkloadUpdateController
-compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-controller/watch/drain/evacuation/fuzz FuzzExecute FuzzEvacuationExecute
-compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-controller/watch/drain/disruptionbudget/fuzz FuzzExecute FuzzDisruptionBudgetExecute
+compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-controller/watch/drain/evacuation/fuzz FuzzEvacuationExecute FuzzEvacuationExecute
+compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-controller/watch/drain/disruptionbudget/fuzz FuzzDisruptionBudgetExecute FuzzDisruptionBudgetExecute
 
 # Build virt-operator fuzzers
 compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-operator/resource/apply/fuzz FuzzReconciler FuzzReconciler
@@ -139,20 +152,26 @@ compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-operator/resource/gene
 # Build virt-handler fuzzers
 compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-handler/hotplug-disk/fuzz FuzzHotplugVolumeMounting FuzzHotplugVolumeMounting
 compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-handler/hotplug-disk/fuzz FuzzHotplugOwnershipValidation FuzzHotplugOwnershipValidation
-compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-handler/hotplug-disk/fuzz FuzzHotplugDeviceCreation FuzzHotplugDeviceCreation
-compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-handler/hotplug-disk/fuzz FuzzHotplugVolumeSourceValidation FuzzHotplugVolumeSourceValidation
-compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-handler/hotplug-disk/fuzz FuzzHotplugVMIVolumeStatus FuzzHotplugVMIVolumeStatus
-compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-handler/hotplug-disk/fuzz FuzzHotplugMountRecord FuzzHotplugMountRecord
 
 # Build host-disk fuzzers
 compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/host-disk/fuzz FuzzHostDiskSymlinkContainment FuzzHostDiskSymlinkContainment
 compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/host-disk/fuzz FuzzHostDiskOwnershipValidation FuzzHostDiskOwnershipValidation
 compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/host-disk/fuzz FuzzPVCDiskSymlinkEscape FuzzPVCDiskSymlinkEscape
+compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/host-disk/fuzz FuzzHostDiskTypeValidation FuzzHostDiskTypeValidation
 
 # Build webhook fuzzers
-#compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-api/webhooks/mutating-webhook FuzzWebhookMutators FuzzWebhookMutators
-#compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-api/webhooks/validating-webhook FuzzWebhookAdmitters FuzzWebhookAdmitters
+compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-api/webhooks/mutating-webhook FuzzWebhookMutators FuzzWebhookMutators
+compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-api/webhooks/validating-webhook FuzzWebhookAdmitters FuzzWebhookAdmitters
 
 # Build FuzzAdmitter with compile_native_go_fuzzer_v2 (no longer needs -preserve thanks to no-op validator)
 compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-api/webhooks/fuzz FuzzAdmitterFast FuzzAdmitter
+
+# Build instancetype apply fuzzer
+compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/instancetype/apply/fuzz FuzzInstancetypeApply FuzzInstancetypeApply
+
+# Build REST subresource handler fuzzer
+compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-api/rest/fuzz FuzzSubresourceHandlers FuzzSubresourceHandlers
+
+# Build template service fuzzer
+compile_native_go_fuzzer_v2 kubevirt.io/kubevirt/pkg/virt-controller/services/fuzz FuzzTemplateService FuzzTemplateService
 

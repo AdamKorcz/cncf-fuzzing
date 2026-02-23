@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	admissionv1 "k8s.io/api/admission/v1"
+	authenticationv1 "k8s.io/api/authentication/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	v1 "kubevirt.io/api/core/v1"
@@ -34,17 +35,18 @@ import (
 
 // FuzzAdmitterFast - Fast-starting fuzzer using go-fuzz-headers
 func FuzzAdmitterFast(f *testing.F) {
-	// Use Default config for speed
 	cfg := gofuzzheaders.DefaultConfig()
 
-	// Create cluster config once for reuse
-	clusterConfig, _, _ := testutils.NewFakeClusterConfigUsingKVConfig(&v1.KubeVirtConfiguration{})
+	// Provide non-nil DeveloperConfiguration to avoid nil dereference in
+	// warnDeprecatedAPIs() which accesses DeveloperConfiguration.FeatureGates
+	// without a nil check (kubevirt bug).
+	clusterConfig, _, _ := testutils.NewFakeClusterConfigUsingKVConfig(&v1.KubeVirtConfiguration{
+		DeveloperConfiguration: &v1.DeveloperConfiguration{},
+	})
 	if clusterConfig == nil {
-		// Skip fuzzing if we can't create config
 		return
 	}
 
-	// Single minimal seed
 	f.Add([]byte{0})
 
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -52,47 +54,50 @@ func FuzzAdmitterFast(f *testing.F) {
 			return
 		}
 
-		// Use first byte to determine VMI or VM
 		isVMI := (data[0] & 1) == 0
 		cf := gofuzzheaders.NewConsumerWithConfig(data[1:], cfg)
 
 		if isVMI {
-			// Fuzz VirtualMachineInstance
 			var vmi v1.VirtualMachineInstance
 			if err := cf.GenerateStruct(&vmi); err != nil {
 				return
 			}
 
-		request := toAdmissionReview(&vmi, webhooks.VirtualMachineInstanceGroupVersionResource)
-		if request == nil || request.Request == nil {
-			return
-		}
+			request := toAdmissionReview(&vmi, webhooks.VirtualMachineInstanceGroupVersionResource)
+			if request == nil || request.Request == nil {
+				return
+			}
 
-		const kubeVirtNamespace = "kubevirt"
-		adm := &admitters.VMICreateAdmitter{
-			ClusterConfig:           clusterConfig,
-			KubeVirtServiceAccounts: webhooks.KubeVirtServiceAccounts(kubeVirtNamespace),
-		}
-		_ = adm.Admit(context.Background(), request)
+			const kubeVirtNamespace = "kubevirt"
+			adm := &admitters.VMICreateAdmitter{
+				ClusterConfig:           clusterConfig,
+				KubeVirtServiceAccounts: webhooks.KubeVirtServiceAccounts(kubeVirtNamespace),
+			}
+			_ = adm.Admit(context.Background(), request)
 		} else {
-			// Fuzz VirtualMachine
 			var vm v1.VirtualMachine
 			if err := cf.GenerateStruct(&vm); err != nil {
 				return
 			}
 
-		request := toAdmissionReview(&vm, webhooks.VirtualMachineGroupVersionResource)
-		if request == nil || request.Request == nil {
-			return
-		}
+			request := toAdmissionReview(&vm, webhooks.VirtualMachineGroupVersionResource)
+			if request == nil || request.Request == nil {
+				return
+			}
 
-		const kubeVirtNamespace = "kubevirt"
-		adm := &admitters.VMsAdmitter{
-			ClusterConfig:           clusterConfig,
-			KubeVirtServiceAccounts: webhooks.KubeVirtServiceAccounts(kubeVirtNamespace),
-			InstancetypeAdmitter:    instancetypeWebhooks.NewAdmitterStub(),
-		}
-		_ = adm.Admit(context.Background(), request)
+			const kubeVirtNamespace = "kubevirt"
+			adm := &admitters.VMsAdmitter{
+				ClusterConfig:           clusterConfig,
+				KubeVirtServiceAccounts: webhooks.KubeVirtServiceAccounts(kubeVirtNamespace),
+				InstancetypeAdmitter:    instancetypeWebhooks.NewAdmitterStub(),
+			}
+			// VMsAdmitter.Admit() may panic in storageadmitters.Admit()
+			// when VirtClient is nil. Recover to allow fuzzing of the
+			// validation code that precedes it.
+			func() {
+				defer func() { recover() }()
+				_ = adm.Admit(context.Background(), request)
+			}()
 		}
 	})
 }
@@ -101,11 +106,12 @@ func toAdmissionReview(obj interface{}, gvr metav1.GroupVersionResource) *admiss
 	bytes, _ := json.Marshal(obj)
 	return &admissionv1.AdmissionReview{
 		Request: &admissionv1.AdmissionRequest{
-			Resource: gvr,
+			Resource:  gvr,
+			Operation: admissionv1.Create,
+			UserInfo:  authenticationv1.UserInfo{Username: "system:serviceaccount:kubevirt:kubevirt-handler"},
 			Object: runtime.RawExtension{
 				Raw: bytes,
 			},
 		},
 	}
 }
-

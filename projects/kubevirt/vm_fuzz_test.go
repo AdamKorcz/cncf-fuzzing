@@ -33,6 +33,7 @@ import (
 	extv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8sTesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
@@ -93,15 +94,15 @@ func NewFakeClusterConfigUsingKVConfig(kv *KVv1.KubeVirt) (*virtconfig.ClusterCo
 	return NewFakeClusterConfigUsingKV(kv)
 }
 
-// FuzzExecute add up to 3 virtual machines
+// FuzzVMExecute add up to 3 virtual machines
 // to the context and then runs the controller.
-func FuzzExecute(f *testing.F) {
+func FuzzVMExecute(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte, numberOfVMs uint8) {
 		if len(data) < 100 {
 			return
 		}
 		currentName := 1
-		
+
 		// Create go-fuzz-headers consumer with custom functions
 		cf := gofuzzheaders.NewConsumer(data)
 		cf.AddFuncs([]interface{}{
@@ -110,19 +111,32 @@ func FuzzExecute(f *testing.F) {
 			fuzztestutils.CustomVMIFuzzer(k8sv1.NamespaceDefault),
 		})
 
+		// Pick a RunStrategy from fuzz data
+		runStrategies := []v1.VirtualMachineRunStrategy{
+			v1.RunStrategyAlways,
+			v1.RunStrategyHalted,
+			v1.RunStrategyManual,
+			v1.RunStrategyRerunOnFailure,
+			v1.RunStrategyOnce,
+		}
+		var stratIdx uint8
+		cf.GenerateStruct(&stratIdx)
+		runStrategy := runStrategies[int(stratIdx)%len(runStrategies)]
+
 		namespaceInformer, nsCs := testutils.NewFakeInformerFor(&k8sv1.Namespace{})
 		vms := make([]*v1.VirtualMachine, 0)
+		vmis := make([]*v1.VirtualMachineInstance, 0)
 		for range int(numberOfVMs) % maxResources {
 			virtualMachine := &v1.VirtualMachine{}
 			if err := cf.GenerateStruct(virtualMachine); err != nil {
 				continue
 			}
-			
+
 			virtualMachine.TypeMeta = metav1.TypeMeta{
 				Kind:       "VirtualMachine",
 				APIVersion: v1.SchemeGroupVersion.String(),
 			}
-			
+
 			// Ensure name is set (custom fuzzer should handle this, but double-check)
 			if virtualMachine.GetObjectMeta().GetName() == "" {
 				name := fmt.Sprintf("vm-%d", currentName)
@@ -131,6 +145,14 @@ func FuzzExecute(f *testing.F) {
 			}
 			if virtualMachine.GetObjectMeta().GetNamespace() == "" {
 				virtualMachine.Namespace = k8sv1.NamespaceDefault
+			}
+
+			// Set a valid RunStrategy so the controller enters meaningful code paths
+			virtualMachine.Spec.RunStrategy = &runStrategy
+
+			// Ensure UID is set for OwnerReference matching
+			if virtualMachine.UID == "" {
+				virtualMachine.UID = types.UID(rand.String(10))
 			}
 
 			// Custom fuzzer should create template, but ensure it's there
@@ -204,22 +226,51 @@ func FuzzExecute(f *testing.F) {
 			}
 			virtualMachine.Status.VolumeRequests = volRequests
 
-			var setLatestAnnotation bool
-			cf.GenerateStruct(&setLatestAnnotation)
-			// This helps the vm overcome some checks early in the callgraph
-			if setLatestAnnotation {
-				virtcontroller.SetLatestApiVersionAnnotation(virtualMachine)
-			}
+			// Always set latest API version annotation to pass early checks
+			virtcontroller.SetLatestApiVersionAnnotation(virtualMachine)
+
 			ns := &k8sv1.Namespace{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: virtualMachine.Namespace,
 				},
 			}
 			if err := namespaceInformer.GetStore().Add(ns); err != nil {
-				panic(err)
 				continue
 			}
 			defer namespaceInformer.GetStore().Delete(virtualMachine.Namespace)
+
+			// Create a matching VMI for this VM (VM controller looks up VMI by same namespace/name)
+			var createVMI bool
+			cf.GenerateStruct(&createVMI)
+			if createVMI {
+				vmiPhases := []v1.VirtualMachineInstancePhase{
+					v1.Running, v1.Pending, v1.Scheduling, v1.Scheduled,
+					v1.Succeeded, v1.Failed,
+				}
+				var phaseIdx uint8
+				cf.GenerateStruct(&phaseIdx)
+
+				vmi := &v1.VirtualMachineInstance{
+					TypeMeta: metav1.TypeMeta{
+						Kind:       "VirtualMachineInstance",
+						APIVersion: v1.SchemeGroupVersion.String(),
+					},
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      virtualMachine.Name, // Must match VM name
+						Namespace: virtualMachine.Namespace,
+						UID:       types.UID(rand.String(10)),
+						OwnerReferences: []metav1.OwnerReference{
+							*metav1.NewControllerRef(virtualMachine, v1.VirtualMachineGroupVersionKind),
+						},
+					},
+					Status: v1.VirtualMachineInstanceStatus{
+						Phase: vmiPhases[int(phaseIdx)%len(vmiPhases)],
+					},
+				}
+				virtcontroller.SetLatestApiVersionAnnotation(vmi)
+				vmis = append(vmis, vmi)
+			}
+
 			vms = append(vms, virtualMachine)
 		}
 		// There is no point in continuing
@@ -261,6 +312,10 @@ func FuzzExecute(f *testing.F) {
 			if err != nil {
 				return
 			}
+		}
+		// Add VMIs to the indexer so VM controller can find them
+		for _, vmi := range vmis {
+			vmiInformer.GetIndexer().Add(vmi)
 		}
 
 		// When running this fuzzer on OSS-Fuzz, we need to shut down
@@ -388,7 +443,7 @@ func FuzzExecute(f *testing.F) {
 			}
 			key, err := virtcontroller.KeyFunc(virtualMachine)
 			if err != nil {
-				return
+				continue
 			}
 			controller.Queue.Add(key)
 			virtClient.EXPECT().VirtualMachine(virtualMachine.Namespace).Return(

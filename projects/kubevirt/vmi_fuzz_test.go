@@ -31,6 +31,7 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	extv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	k8sfield "k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
@@ -92,10 +93,10 @@ func NewFakeClusterConfigUsingKVConfig(kv *virtv1.KubeVirt) (*virtconfig.Cluster
 	return NewFakeClusterConfigUsingKV(kv)
 }
 
-// FuzzExecute add up to 3 virtual machine instances,
+// FuzzVMIExecute add up to 3 virtual machine instances,
 // pods, persistent volume claims and data volumes
 // to the context and then runs the controller.
-func FuzzExecute(f *testing.F) {
+func FuzzVMIExecute(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte, numberOfVMI, numberOfPods, numberOfPVC, numberOfDataVolumes uint8) {
 		currentName := 1
 		
@@ -109,11 +110,19 @@ func FuzzExecute(f *testing.F) {
 			fuzztestutils.CustomDataVolumeFuzzer(),
 		})
 		
+		// Pick a VMI phase from fuzz data
+		vmiPhases := []virtv1.VirtualMachineInstancePhase{
+			virtv1.Pending, virtv1.Scheduling, virtv1.Scheduled,
+			virtv1.Running, virtv1.Succeeded, virtv1.Failed,
+		}
+		var phaseIdx uint8
+		cf.GenerateStruct(&phaseIdx)
+
 		VMIs := make([]*virtv1.VirtualMachineInstance, 0)
 		for _ = range int(numberOfVMI) % maxResources {
 			vmi := &virtv1.VirtualMachineInstance{}
 			cf.GenerateStruct(vmi)
-			
+
 			// Ensure name is set (custom fuzzer should handle this, but double-check)
 			if vmi.GetObjectMeta().GetName() == "" {
 				name := fmt.Sprintf("vmi-%d", currentName)
@@ -123,23 +132,31 @@ func FuzzExecute(f *testing.F) {
 			if vmi.GetObjectMeta().GetNamespace() == "" {
 				vmi.Namespace = k8sv1.NamespaceDefault
 			}
-			
+
 			vmi.TypeMeta = metav1.TypeMeta{
 				Kind:       "VirtualMachineInstance",
 				APIVersion: virtv1.SchemeGroupVersion.String(),
 			}
-			
+
+			// Ensure UID is set for OwnerReference matching
+			if vmi.UID == "" {
+				vmi.UID = types.UID(rand.String(10))
+			}
+
+			// Set a meaningful VMI phase so the controller enters different code paths
+			vmi.Status.Phase = vmiPhases[int(phaseIdx+uint8(len(VMIs)))%len(vmiPhases)]
+
 			// Always set latest API version annotation to pass validation
 			kvcontroller.SetLatestApiVersionAnnotation(vmi)
-			
+
 			VMIs = append(VMIs, vmi)
 		}
-		
+
 		pods := make([]*k8sv1.Pod, 0)
-		for _ = range int(numberOfPods) % maxResources {
+		for i := range int(numberOfPods) % maxResources {
 			pod := &k8sv1.Pod{}
 			cf.GenerateStruct(pod)
-			
+
 			// Ensure valid metadata
 			if pod.GetObjectMeta().GetName() == "" {
 				pod.Name = fmt.Sprintf("pod-%d", currentName)
@@ -148,10 +165,30 @@ func FuzzExecute(f *testing.F) {
 			if pod.GetObjectMeta().GetNamespace() == "" {
 				pod.Namespace = k8sv1.NamespaceDefault
 			}
-			
+
 			pod.TypeMeta = metav1.TypeMeta{
 				Kind:       "Pod",
 				APIVersion: k8sv1.SchemeGroupVersion.String(),
+			}
+
+			// Link pod to VMI via OwnerReference so CurrentVMIPod() can match them
+			if i < len(VMIs) {
+				vmi := VMIs[i]
+				pod.Namespace = vmi.Namespace
+				pod.OwnerReferences = []metav1.OwnerReference{
+					*metav1.NewControllerRef(vmi, virtv1.VirtualMachineInstanceGroupVersionKind),
+				}
+				if pod.Labels == nil {
+					pod.Labels = make(map[string]string)
+				}
+				pod.Labels[virtv1.CreatedByLabel] = string(vmi.UID)
+				pod.Labels[virtv1.AppLabel] = "virt-launcher"
+				// Set pod phase to Running so VMI controller processes it
+				pod.Status.Phase = k8sv1.PodRunning
+				pod.Status.Conditions = append(pod.Status.Conditions, k8sv1.PodCondition{
+					Type:   k8sv1.PodReady,
+					Status: k8sv1.ConditionTrue,
+				})
 			}
 			pods = append(pods, pod)
 		}
@@ -286,62 +323,27 @@ func FuzzExecute(f *testing.F) {
 		defer vmiCs.Shutdown()
 		defer vmCs.Shutdown()
 
+		// Always add VMIs to both store and queue so Execute() processes them
 		for _, vmi := range VMIs {
-			// index and queue or create:
-			var indexAndQueue bool
-			cf.GenerateStruct(&indexAndQueue)
-			if indexAndQueue {
-				err := vmiInformer.GetIndexer().Add(vmi)
-				if err != nil {
-					return
-				}
-			} else {
-				_, err := virtClientset.KubevirtV1().VirtualMachineInstances(vmi.Namespace).Create(context.Background(), vmi, metav1.CreateOptions{})
-				if err != nil {
-					return
-				}
-				virtClient.EXPECT().VirtualMachineInstance(vmi.ObjectMeta.Namespace).Return(
-					virtClientset.KubevirtV1().VirtualMachineInstances(vmi.ObjectMeta.Namespace),
-				).AnyTimes()
+			vmiInformer.GetIndexer().Add(vmi)
+			virtClient.EXPECT().VirtualMachineInstance(vmi.ObjectMeta.Namespace).Return(
+				virtClientset.KubevirtV1().VirtualMachineInstances(vmi.ObjectMeta.Namespace),
+			).AnyTimes()
+			var create bool
+			cf.GenerateStruct(&create)
+			if create {
+				virtClientset.KubevirtV1().VirtualMachineInstances(vmi.Namespace).Create(context.Background(), vmi, metav1.CreateOptions{})
 			}
 		}
+		// Always add pods to store so CurrentVMIPod() can find them
 		for _, pod := range pods {
-			// index and queue or create:
-			var indexAndQueue bool
-			cf.GenerateStruct(&indexAndQueue)
-			if indexAndQueue {
-				err := podInformer.GetIndexer().Add(pod)
-				if err != nil {
-					return
-				}
-			} else {
-				_, err := kubeClient.CoreV1().Pods(pod.Namespace).Create(context.Background(), pod, metav1.CreateOptions{})
-				if err != nil {
-					return
-				}
-			}
+			podInformer.GetIndexer().Add(pod)
 		}
 		for _, pvc := range PVCs {
-			// index and queue or create:
-			var indexAndQueue bool
-			cf.GenerateStruct(&indexAndQueue)
-			if indexAndQueue {
-				err := pvcInformer.GetIndexer().Add(pvc)
-				if err != nil {
-					return
-				}
-			} else {
-				_, err := kubeClient.CoreV1().PersistentVolumeClaims(pvc.Namespace).Create(context.Background(), pvc, metav1.CreateOptions{})
-				if err != nil {
-					return
-				}
-			}
+			pvcInformer.GetIndexer().Add(pvc)
 		}
 		for _, dataVolume := range dataVolumes {
-			err := dataVolumeInformer.GetIndexer().Add(dataVolume)
-			if err != nil {
-				return
-			}
+			dataVolumeInformer.GetIndexer().Add(dataVolume)
 		}
 
 		controller, err := vmi.NewController(
@@ -375,77 +377,36 @@ func FuzzExecute(f *testing.F) {
 			panic(err)
 		}
 
-		// Shut down the default queue to avoid excessive memory usage.
-		defer controller.Queue.ShutDown()
 		// Wrap our workqueue to have a way to detect when we are done processing updates
 		mockQueue := testutils.NewMockWorkQueue(controller.Queue)
 		controller.Queue = mockQueue
+		// Shut down the queue (now the mock) to avoid excessive memory usage.
+		defer controller.Queue.ShutDown()
 
 		// Set up mock client
 		virtClient.EXPECT().CoreV1().Return(kubeClient.CoreV1()).AnyTimes()
 		networkClient := fakenetworkclient.NewSimpleClientset()
 		virtClient.EXPECT().NetworkClient().Return(networkClient).AnyTimes()
 
-		// Add the resources to the context
+		// Add VMI keys to the queue so Execute() processes them
 		for _, vmi := range VMIs {
-			// index and queue or create:
-			var indexAndQueue bool
-			cf.GenerateStruct(&indexAndQueue)
-			if indexAndQueue {
-				key, err := kvcontroller.KeyFunc(vmi)
-				if err != nil {
-					return
-				}
-				controller.Queue.Add(key)
-
-			} else {
-				_, err = virtClientset.KubevirtV1().VirtualMachineInstances(vmi.Namespace).Create(context.Background(), vmi, metav1.CreateOptions{})
-				if err != nil {
-					return
-				}
+			key, err := kvcontroller.KeyFunc(vmi)
+			if err != nil {
+				continue
 			}
-			virtClient.EXPECT().VirtualMachineInstance(vmi.ObjectMeta.Namespace).Return(
-				virtClientset.KubevirtV1().VirtualMachineInstances(vmi.ObjectMeta.Namespace),
-			).AnyTimes()
-		}
-		for _, pod := range pods {
-			// index and queue or create:
-			var indexAndQueue bool
-			cf.GenerateStruct(&indexAndQueue)
-			if indexAndQueue {
-				key, err := kvcontroller.KeyFunc(pod)
-				if err != nil {
-					return
-				}
-				controller.Queue.Add(key)
-			} else {
-				_, err = kubeClient.CoreV1().Pods(pod.Namespace).Create(context.Background(), pod, metav1.CreateOptions{})
-				if err != nil {
-					return
-				}
-			}
+			controller.Queue.Add(key)
 		}
 		for _, pvc := range PVCs {
-			// index and queue or create:
-			var indexAndQueue bool
-			cf.GenerateStruct(&indexAndQueue)
-			if indexAndQueue {
-				key, err := kvcontroller.KeyFunc(pvc)
-				if err != nil {
-					return
-				}
-				controller.Queue.Add(key)
-			} else {
-				_, err = kubeClient.CoreV1().PersistentVolumeClaims(pvc.Namespace).Create(context.Background(), pvc, metav1.CreateOptions{})
-				if err != nil {
-					return
-				}
+			key, err := kvcontroller.KeyFunc(pvc)
+			if err != nil {
+				continue
 			}
+			controller.Queue.Add(key)
 		}
 		for _, dataVolume := range dataVolumes {
 			key, err := kvcontroller.KeyFunc(dataVolume)
 			if err != nil {
-				return
+				continue
 			}
 			controller.Queue.Add(key)
 		}

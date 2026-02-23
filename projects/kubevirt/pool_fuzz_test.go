@@ -25,6 +25,8 @@ import (
 	k8sv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/rand"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8sTesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
@@ -45,9 +47,9 @@ var (
 	maxResources = 3
 )
 
-// FuzzExecute adds random resources to the context
+// FuzzPoolExecute adds random resources to the context
 // and then runs the controller.
-func FuzzExecute(f *testing.F) {
+func FuzzPoolExecute(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte, numberOfCRs, numberOfVMs uint8) {
 		// Create go-fuzz-headers consumer with custom functions
 		cf := gofuzzheaders.NewConsumer(data)
@@ -58,6 +60,43 @@ func FuzzExecute(f *testing.F) {
 			fuzztestutils.CustomVMPoolFuzzer(k8sv1.NamespaceDefault),
 		})
 
+		// Create pools first so we can wire VMs to them
+		vmPools := make([]*poolv1.VirtualMachinePool, 0)
+		for _ = range int(numberOfVMs) % maxResources {
+			vmPool := &poolv1.VirtualMachinePool{}
+			if err := cf.GenerateStruct(vmPool); err != nil {
+				continue
+			}
+			if vmPool == nil {
+				continue
+			}
+			if vmPool.Name == "" {
+				vmPool.Name = fmt.Sprintf("pool-%d", len(vmPools))
+			}
+			if vmPool.Namespace == "" {
+				vmPool.Namespace = k8sv1.NamespaceDefault
+			}
+			if vmPool.UID == "" {
+				vmPool.UID = types.UID(rand.String(10))
+			}
+
+			// Set up selector that matches a known label
+			selectorLabel := fmt.Sprintf("pool-%s", vmPool.Name)
+			vmPool.Spec.Selector = &metav1.LabelSelector{
+				MatchLabels: map[string]string{
+					"kubevirt.io/vmpool": selectorLabel,
+				},
+			}
+
+			// Set template labels to match the selector
+			if vmPool.Spec.VirtualMachineTemplate.ObjectMeta.Labels == nil {
+				vmPool.Spec.VirtualMachineTemplate.ObjectMeta.Labels = make(map[string]string)
+			}
+			vmPool.Spec.VirtualMachineTemplate.ObjectMeta.Labels["kubevirt.io/vmpool"] = selectorLabel
+
+			vmPools = append(vmPools, vmPool)
+		}
+
 		crs := make([]*appsv1.ControllerRevision, 0)
 		for _ = range int(numberOfCRs) % maxResources {
 			cr := &appsv1.ControllerRevision{
@@ -66,6 +105,19 @@ func FuzzExecute(f *testing.F) {
 					Namespace: k8sv1.NamespaceDefault,
 				},
 				Revision: int64(1 + len(crs)),
+			}
+			// Link CR to a pool via OwnerReference
+			if len(vmPools) > 0 {
+				pool := vmPools[len(crs)%len(vmPools)]
+				cr.OwnerReferences = []metav1.OwnerReference{
+					{
+						APIVersion: poolv1.SchemeGroupVersion.String(),
+						Kind:       "VirtualMachinePool",
+						Name:       pool.Name,
+						UID:        pool.UID,
+						Controller: func() *bool { b := true; return &b }(),
+					},
+				}
 			}
 			crs = append(crs, cr)
 		}
@@ -76,9 +128,40 @@ func FuzzExecute(f *testing.F) {
 			if err := cf.GenerateStruct(vm); err != nil {
 				continue
 			}
-			if vm != nil {
-				vms = append(vms, vm)
+			if vm == nil {
+				continue
 			}
+			if vm.Name == "" {
+				vm.Name = fmt.Sprintf("vm-%d", len(vms))
+			}
+			if vm.Namespace == "" {
+				vm.Namespace = k8sv1.NamespaceDefault
+			}
+
+			// Link VM to a pool via OwnerReference and labels
+			if len(vmPools) > 0 {
+				pool := vmPools[len(vms)%len(vmPools)]
+				selectorLabel := fmt.Sprintf("pool-%s", pool.Name)
+
+				vm.OwnerReferences = []metav1.OwnerReference{
+					{
+						APIVersion: poolv1.SchemeGroupVersion.String(),
+						Kind:       "VirtualMachinePool",
+						Name:       pool.Name,
+						UID:        pool.UID,
+						Controller: func() *bool { b := true; return &b }(),
+					},
+				}
+				if vm.Labels == nil {
+					vm.Labels = make(map[string]string)
+				}
+				vm.Labels["kubevirt.io/vmpool"] = selectorLabel
+				// Set revision name label
+				revisionName := fmt.Sprintf("%s-0", pool.Name)
+				vm.Labels[v1.VirtualMachinePoolRevisionName] = revisionName
+			}
+
+			vms = append(vms, vm)
 		}
 
 		vmis := make([]*v1.VirtualMachineInstance, 0)
@@ -87,22 +170,12 @@ func FuzzExecute(f *testing.F) {
 			if err := cf.GenerateStruct(vmi); err != nil {
 				continue
 			}
-			if vmi != nil {
-				vmis = append(vmis, vmi)
-			}
-		}
-
-		vmPools := make([]*poolv1.VirtualMachinePool, 0)
-		for _ = range int(numberOfVMs) % maxResources {
-			vmPool := &poolv1.VirtualMachinePool{}
-			if err := cf.GenerateStruct(vmPool); err != nil {
+			if vmi == nil {
 				continue
 			}
-			if vmPool != nil {
-				vmPools = append(vmPools, vmPool)
-			}
+			vmis = append(vmis, vmi)
 		}
-		
+
 		// There is no point in continuing
 		// if we have not created any resources.
 		if len(vms)+len(vmis)+len(vmPools) < 3 {
@@ -111,15 +184,20 @@ func FuzzExecute(f *testing.F) {
 
 		virtClient := kubecli.NewMockKubevirtClient(gomock.NewController(t))
 
-		vmiInformer, _ := testutils.NewFakeInformerFor(&v1.VirtualMachineInstance{})
-		vmInformer, _ := testutils.NewFakeInformerFor(&v1.VirtualMachine{})
-		poolInformer, _ := testutils.NewFakeInformerFor(&poolv1.VirtualMachinePool{})
-		pvcInformer, _ := testutils.NewFakeInformerFor(&k8sv1.PersistentVolumeClaim{})
-		dvInformer, _ := testutils.NewFakeInformerFor(&cdiv1.DataVolume{})
+		vmiInformer, vmiCs := testutils.NewFakeInformerFor(&v1.VirtualMachineInstance{})
+		defer vmiCs.Shutdown()
+		vmInformer, vmCs := testutils.NewFakeInformerFor(&v1.VirtualMachine{})
+		defer vmCs.Shutdown()
+		poolInformer, poolCs := testutils.NewFakeInformerFor(&poolv1.VirtualMachinePool{})
+		defer poolCs.Shutdown()
+		pvcInformer, pvcCs := testutils.NewFakeInformerFor(&k8sv1.PersistentVolumeClaim{})
+		defer pvcCs.Shutdown()
+		dvInformer, dvCs := testutils.NewFakeInformerFor(&cdiv1.DataVolume{})
+		defer dvCs.Shutdown()
 		recorder := record.NewFakeRecorder(100)
 		recorder.IncludeObject = true
 
-		crInformer, _ := testutils.NewFakeInformerWithIndexersFor(&appsv1.ControllerRevision{}, cache.Indexers{
+		crInformer, crCs := testutils.NewFakeInformerWithIndexersFor(&appsv1.ControllerRevision{}, cache.Indexers{
 			"vmpool": func(obj interface{}) ([]string, error) {
 				cr := obj.(*appsv1.ControllerRevision)
 				for _, ref := range cr.OwnerReferences {
@@ -130,6 +208,7 @@ func FuzzExecute(f *testing.F) {
 				return nil, nil
 			},
 		})
+		defer crCs.Shutdown()
 
 		controller, _ := pool.NewController(virtClient,
 			vmiInformer,
@@ -147,8 +226,16 @@ func FuzzExecute(f *testing.F) {
 		}
 		
 		fakeVirtClient := kubevirtfake.NewSimpleClientset()
+
+		// Replace queue with mock BEFORE adding items or shutting down.
+		// The mock wraps the original queue - Add() delegates to it, Get() reads from it.
+		// Do NOT shut down the original queue before Execute(), as ShutDown() causes
+		// Add() to silently drop items and Get() to return quit=true.
 		mockQueue := testutils.NewMockWorkQueue(pool.GetQueue(controller))
-		
+		pool.SetQueue(controller, mockQueue)
+		// Shut down the queue after Execute() completes to clean up goroutines
+		defer pool.ShutdownCtrlQueue(controller)
+
 		// Add the resources to the context
 		for _, cr := range crs {
 			if cr == nil {
@@ -157,11 +244,11 @@ func FuzzExecute(f *testing.F) {
 			crInformer.GetIndexer().Add(cr)
 			key, err := virtcontroller.KeyFunc(cr)
 			if err != nil || key == "" {
-				return
+				continue // Skip bad keys, don't abort
 			}
 			mockQueue.Add(key)
 		}
-		
+
 		for _, vm := range vms {
 			if vm == nil {
 				continue
@@ -169,11 +256,11 @@ func FuzzExecute(f *testing.F) {
 			vmInformer.GetIndexer().Add(vm)
 			key, err := virtcontroller.KeyFunc(vm)
 			if err != nil || key == "" {
-				return
+				continue // Skip bad keys, don't abort
 			}
 			mockQueue.Add(key)
 		}
-		
+
 		for _, vmi := range vmis {
 			if vmi == nil {
 				continue
@@ -181,11 +268,11 @@ func FuzzExecute(f *testing.F) {
 			vmiInformer.GetStore().Add(vmi)
 			key, err := virtcontroller.KeyFunc(vmi)
 			if err != nil || key == "" {
-				return
+				continue // Skip bad keys, don't abort
 			}
 			mockQueue.Add(key)
 		}
-		
+
 		for _, vmPool := range vmPools {
 			if vmPool == nil {
 				continue
@@ -193,17 +280,14 @@ func FuzzExecute(f *testing.F) {
 			poolInformer.GetIndexer().Add(vmPool)
 			key, err := virtcontroller.KeyFunc(vmPool)
 			if err != nil || key == "" {
-				return
+				continue // Skip bad keys, don't abort
 			}
 			mockQueue.Add(key)
 		}
-		
+
 		if mockQueue.Len() == 0 {
 			return
 		}
-		
-		pool.ShutdownCtrlQueue(controller)
-		pool.SetQueue(controller, mockQueue)
 
 		// Set up mock client
 		virtClient.EXPECT().VirtualMachineInstance(gomock.Any()).Return(fakeVirtClient.KubevirtV1().VirtualMachineInstances(metav1.NamespaceDefault)).AnyTimes()
@@ -219,8 +303,7 @@ func FuzzExecute(f *testing.F) {
 		})
 		virtClient.EXPECT().AppsV1().Return(k8sClient.AppsV1()).AnyTimes()
 
-		// Run the controller - ignore any errors from invalid queue items
-		// The fuzzer may generate invalid data that causes execute to fail
+		// Run the controller
 		_ = controller.Execute()
 	})
 }

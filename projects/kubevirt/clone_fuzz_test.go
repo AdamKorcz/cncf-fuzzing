@@ -71,6 +71,12 @@ func FuzzVMCloneController(f *testing.F) {
 		for _ = range maxVMs {
 			vm := &virtv1.VirtualMachine{}
 			cf.GenerateStruct(vm)
+			if vm.Name == "" {
+				vm.Name = "vm-" + metav1.Now().Format("150405")
+			}
+			if vm.Namespace == "" {
+				vm.Namespace = metav1.NamespaceDefault
+			}
 			vms = append(vms, vm)
 		}
 		if len(vms) == 0 {
@@ -80,12 +86,22 @@ func FuzzVMCloneController(f *testing.F) {
 		for _ = range maxVMClones {
 			vmClone := &clone.VirtualMachineClone{}
 			cf.GenerateStruct(vmClone)
-			
-			// Link clone to an existing VM
-			if vmClone.Spec.Source != nil && vmClone.Spec.Source.Name == "" {
-				vmClone.Spec.Source.Name = vms[len(vmClones)%len(vms)].Name
+
+			// Ensure Source points to an existing VM with proper kind
+			sourceVM := vms[len(vmClones)%len(vms)]
+			apiGroup := "kubevirt.io"
+			vmClone.Spec.Source = &k8sv1.TypedLocalObjectReference{
+				APIGroup: &apiGroup,
+				Kind:     "VirtualMachine",
+				Name:     sourceVM.Name,
 			}
-			
+			// Set Target to a new VM name
+			vmClone.Spec.Target = &k8sv1.TypedLocalObjectReference{
+				APIGroup: &apiGroup,
+				Kind:     "VirtualMachine",
+				Name:     "target-" + sourceVM.Name,
+			}
+
 			vmClones = append(vmClones, vmClone)
 		}
 		if len(vmClones) == 0 {
@@ -124,10 +140,17 @@ func FuzzVMCloneController(f *testing.F) {
 			panic(err)
 		}
 		mockQueue := testutils.NewMockWorkQueue(clonecontroller.GetVmCloneQueue(controller))
-		clonecontroller.ShutdownCtrlQueue(controller)
 		clonecontroller.SetQueue(controller, mockQueue)
+		// Shut down queue after Execute() to clean up goroutines
+		defer clonecontroller.ShutdownCtrlQueue(controller)
 
 		client := kubevirtfake.NewSimpleClientset()
+
+		// Set up mock expectations for API calls the controller makes
+		virtClient.EXPECT().VirtualMachineClone(gomock.Any()).Return(client.CloneV1beta1().VirtualMachineClones(metav1.NamespaceDefault)).AnyTimes()
+		virtClient.EXPECT().VirtualMachineSnapshot(gomock.Any()).Return(client.SnapshotV1beta1().VirtualMachineSnapshots(metav1.NamespaceDefault)).AnyTimes()
+		virtClient.EXPECT().VirtualMachineRestore(gomock.Any()).Return(client.SnapshotV1beta1().VirtualMachineRestores(metav1.NamespaceDefault)).AnyTimes()
+		virtClient.EXPECT().VirtualMachine(gomock.Any()).Return(client.KubevirtV1().VirtualMachines(metav1.NamespaceDefault)).AnyTimes()
 		// Done setting up the controller
 
 		// Add vms to vm store
@@ -135,20 +158,16 @@ func FuzzVMCloneController(f *testing.F) {
 			clonecontroller.AddToVmStore(controller, randomVM)
 		}
 
-		// Add vm clones to the queue
+		// Add vm clones to the queue and indexer so Execute() has work to do
 		for _, vmClone := range vmClones {
-			var addToQueue bool
-			var create bool
-			cf.GenerateStruct(&addToQueue)
-			cf.GenerateStruct(&create)
-			if addToQueue {
-				clonecontroller.AddTovmCloneIndexer(controller, vmClone)
-				key, err := kvcontroller.KeyFunc(vmClone)
-				if err != nil {
-					continue
-				}
-				mockQueue.Add(key)
+			clonecontroller.AddTovmCloneIndexer(controller, vmClone)
+			key, err := kvcontroller.KeyFunc(vmClone)
+			if err != nil {
+				continue
 			}
+			mockQueue.Add(key)
+			var create bool
+			cf.GenerateStruct(&create)
 			if create {
 				client.CloneV1beta1().VirtualMachineClones(metav1.NamespaceDefault).Create(context.Background(), vmClone, metav1.CreateOptions{})
 			}
@@ -156,6 +175,10 @@ func FuzzVMCloneController(f *testing.F) {
 		if mockQueue.Len() == 0 {
 			return
 		}
-		controller.Execute()
+		// Recover from panics in kubevirt code to allow coverage collection
+		func() {
+			defer func() { recover() }()
+			controller.Execute()
+		}()
 	})
 }

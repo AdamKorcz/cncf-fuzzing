@@ -25,6 +25,7 @@ import (
 	extv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/client-go/kubernetes/fake"
 	k8sTesting "k8s.io/client-go/testing"
@@ -35,7 +36,6 @@ import (
 	"kubevirt.io/client-go/kubecli"
 	kubevirtfake "kubevirt.io/client-go/kubevirt/fake"
 
-	virtController "kubevirt.io/kubevirt/pkg/controller"
 	virtconfig "kubevirt.io/kubevirt/pkg/virt-config"
 	"kubevirt.io/kubevirt/pkg/virt-controller/watch/drain/evacuation"
 	fuzztestutils "kubevirt.io/kubevirt/pkg/virt-controller/watch/testutils"
@@ -80,9 +80,9 @@ func NewFakeClusterConfigUsingKVConfig(kv *v1.KubeVirt) (*virtconfig.ClusterConf
 	return NewFakeClusterConfigUsingKV(kv)
 }
 
-// FuzzExecute random resources to the context
+// FuzzEvacuationExecute adds random resources to the context
 // and then runs the controller.
-func FuzzExecute(f *testing.F) {
+func FuzzEvacuationExecute(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte,
 		numberOfVMIs,
 		numberOfNodes,
@@ -99,39 +99,82 @@ func FuzzExecute(f *testing.F) {
 			fuzztestutils.CustomVMIMigrationFuzzer(k8sv1.NamespaceDefault),
 		})
 
+		// Pick eviction strategy from fuzz data
+		evictionStrategies := []v1.EvictionStrategy{
+			v1.EvictionStrategyLiveMigrate,
+			v1.EvictionStrategyLiveMigrateIfPossible,
+			v1.EvictionStrategyNone,
+			v1.EvictionStrategyExternal,
+		}
+		var stratIdx uint8
+		cf.GenerateStruct(&stratIdx)
+		evictionStrategy := evictionStrategies[int(stratIdx)%len(evictionStrategies)]
+
+		nodes := make([]*k8sv1.Node, 0)
+		for _ = range int(numberOfNodes) % maxResources {
+			node := &k8sv1.Node{}
+			cf.GenerateStruct(node)
+			if node.Name == "" {
+				node.Name = "node-" + rand.String(5)
+			}
+
+			// Add drain taint to trigger evacuation logic
+			var addDrainTaint bool
+			cf.GenerateStruct(&addDrainTaint)
+			if addDrainTaint {
+				node.Spec.Taints = append(node.Spec.Taints, k8sv1.Taint{
+					Key:    "kubevirt.io/drain",
+					Effect: k8sv1.TaintEffectNoSchedule,
+				})
+			}
+			nodes = append(nodes, node)
+		}
+
 		vmis := make([]*v1.VirtualMachineInstance, 0)
 		for _ = range int(numberOfVMIs) % maxResources {
 			vmi := &v1.VirtualMachineInstance{}
 			cf.GenerateStruct(vmi)
-			
+
 			if vmi.Name == "" {
 				vmi.Name = "vmi-" + rand.String(5)
 			}
 			if vmi.Namespace == "" {
 				vmi.Namespace = k8sv1.NamespaceDefault
 			}
-			vmis = append(vmis, vmi)
-		}
-
-		nodes := make([]*k8sv1.Node, 0)
-		for _ = range int(numberOfNodes) % maxResources {
-			node := &k8sv1.Node{}
-			cf.GenerateStruct(node)
-			nodes = append(nodes, node)
-		}
-		
-		// Assign VMIs to nodes
-		for i, vmi := range vmis {
-			if len(nodes) > 0 && vmi.Status.NodeName == "" {
-				vmi.Status.NodeName = nodes[i%len(nodes)].Name
+			if vmi.UID == "" {
+				vmi.UID = types.UID(rand.String(10))
 			}
+
+			// Assign VMI to a node
+			if len(nodes) > 0 {
+				vmi.Status.NodeName = nodes[len(vmis)%len(nodes)].Name
+			}
+
+			// Set eviction strategy so evacuation controller knows what to do
+			vmi.Spec.EvictionStrategy = &evictionStrategy
+
+			// Set VMI as running and migratable
+			vmi.Status.Phase = v1.Running
+			vmi.Status.Conditions = append(vmi.Status.Conditions, v1.VirtualMachineInstanceCondition{
+				Type:   v1.VirtualMachineInstanceIsMigratable,
+				Status: k8sv1.ConditionTrue,
+			})
+
+			// Some VMIs may already have EvacuationNodeName set
+			var setEvacuation bool
+			cf.GenerateStruct(&setEvacuation)
+			if setEvacuation && vmi.Status.NodeName != "" {
+				vmi.Status.EvacuationNodeName = vmi.Status.NodeName
+			}
+
+			vmis = append(vmis, vmi)
 		}
 
 		pods := make([]*k8sv1.Pod, 0)
 		for _ = range int(numberOfPods) % maxResources {
 			pod := &k8sv1.Pod{}
 			cf.GenerateStruct(pod)
-			
+
 			if pod.Name == "" {
 				pod.Name = "pod-" + rand.String(5)
 			}
@@ -145,7 +188,7 @@ func FuzzExecute(f *testing.F) {
 		for _ = range int(numberOfMigrations) % maxResources {
 			migration := &v1.VirtualMachineInstanceMigration{}
 			cf.GenerateStruct(migration)
-			
+
 			if migration.Name == "" {
 				migration.Name = "migration-" + rand.String(5)
 			}
@@ -163,8 +206,6 @@ func FuzzExecute(f *testing.F) {
 			return
 		}
 
-		stop := make(chan struct{})
-		defer close(stop)
 		ctrl := gomock.NewController(t)
 		virtClient := kubecli.NewMockKubevirtClient(ctrl)
 		fakeVirtClient := kubevirtfake.NewSimpleClientset()
@@ -178,6 +219,7 @@ func FuzzExecute(f *testing.F) {
 		migrationInformer, migrationSource := testutils.NewFakeInformerFor(&v1.VirtualMachineInstanceMigration{})
 		nodeInformer, nodeSource := testutils.NewFakeInformerFor(&k8sv1.Node{})
 		podInformer, podSource := testutils.NewFakeInformerFor(&k8sv1.Pod{})
+		defer vmiSource.Shutdown()
 		defer migrationSource.Shutdown()
 		defer nodeSource.Shutdown()
 		defer podSource.Shutdown()
@@ -218,9 +260,9 @@ func FuzzExecute(f *testing.F) {
 			recorder,
 			virtClient,
 			config)
-		controller.Queue.ShutDown()
 		mockQueue := testutils.NewMockWorkQueue(controller.Queue)
 		controller.Queue = mockQueue
+		defer controller.Queue.ShutDown()
 
 		// Set up mock client
 		virtClient.EXPECT().VirtualMachineInstanceMigration(k8sv1.NamespaceDefault).Return(fakeVirtClient.KubevirtV1().VirtualMachineInstanceMigrations(k8sv1.NamespaceDefault)).AnyTimes()
@@ -233,56 +275,37 @@ func FuzzExecute(f *testing.F) {
 			return true, nil, nil
 		})
 
-		syncCaches := func(stop chan struct{}) {
-			go vmiInformer.Run(stop)
-			go migrationInformer.Run(stop)
-			go nodeInformer.Run(stop)
-			go podInformer.Run(stop)
-
-			cache.WaitForCacheSync(stop,
-				vmiInformer.HasSynced,
-				migrationInformer.HasSynced,
-				nodeInformer.HasSynced,
-				podInformer.HasSynced,
-			)
-		}
-
-		syncCaches(stop)
-
-		// Add the resources to the context
+		// Add resources to stores and queue
+		// The evacuation controller processes NODE keys - execute() looks up nodes in nodeStore
 		for _, vmi := range vmis {
-			key, err := virtController.KeyFunc(vmi)
-			if err != nil {
-				continue
-			}
-			controller.Queue.Add(key)
-			vmiSource.Add(vmi)
+			vmiInformer.GetStore().Add(vmi)
 		}
+		// Only add NODE keys to the queue (the controller processes nodes, not VMIs)
 		for _, node := range nodes {
-			key, err := virtController.KeyFunc(node)
-			if err != nil {
-				continue
-			}
-			controller.Queue.Add(key)
-			nodeSource.Add(node)
+			nodeInformer.GetStore().Add(node)
+			controller.Queue.Add(node.Name) // Nodes are cluster-scoped, key is just the name
 		}
-		for _, pod := range pods {
-			key, err := virtController.KeyFunc(pod)
-			if err != nil {
-				continue
+		// Add pods linked to VMIs for VMIActivePodsCount check
+		for i, pod := range pods {
+			if i < len(vmis) {
+				vmi := vmis[i]
+				pod.Namespace = vmi.Namespace
+				pod.OwnerReferences = []metav1.OwnerReference{
+					*metav1.NewControllerRef(vmi, v1.VirtualMachineInstanceGroupVersionKind),
+				}
+				if pod.Labels == nil {
+					pod.Labels = make(map[string]string)
+				}
+				pod.Labels[v1.CreatedByLabel] = string(vmi.UID)
+				pod.Labels[v1.AppLabel] = "virt-launcher"
+				pod.Status.Phase = k8sv1.PodRunning
 			}
-			controller.Queue.Add(key)
-			podSource.Add(pod)
+			podInformer.GetStore().Add(pod)
 		}
 		for _, migration := range migrations {
-			key, err := virtController.KeyFunc(migration)
-			if err != nil {
-				continue
-			}
-			controller.Queue.Add(key)
-			migrationSource.Add(migration)
+			migrationInformer.GetStore().Add(migration)
 		}
-		if controller.Queue.Len() == 0 {
+		if len(nodes) == 0 {
 			return
 		}
 

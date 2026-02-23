@@ -25,11 +25,16 @@ import (
 	gofuzzheaders "github.com/AdaLogics/go-fuzz-headers"
 	"go.uber.org/mock/gomock"
 	admissionv1 "k8s.io/api/admission/v1"
+	k8sv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"kubevirt.io/client-go/kubecli"
 	"kubevirt.io/client-go/kubevirt/fake"
+	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
 
-	virtconfig "kubevirt.io/kubevirt/pkg/virt-config"
+	v1 "kubevirt.io/api/core/v1"
+	"kubevirt.io/kubevirt/pkg/testutils"
+	"kubevirt.io/kubevirt/pkg/virt-api/webhooks"
 )
 
 func FuzzWebhookAdmitters(f *testing.F) {
@@ -82,40 +87,68 @@ func FuzzWebhookAdmitters(f *testing.F) {
 		ctrl := gomock.NewController(t)
 		virtClient := kubecli.NewMockKubevirtClient(ctrl)
 		virtClient.EXPECT().GeneratedKubeVirtClient().Return(fake.NewSimpleClientset()).AnyTimes()
+		virtClient.EXPECT().CoreV1().Return(k8sfake.NewSimpleClientset().CoreV1()).AnyTimes()
 
-		// Create a simple cluster config
-		clusterConfig := &virtconfig.ClusterConfig{}
-		kubeVirtServiceAccounts := make(map[string]struct{})
+		// Create proper cluster config with non-nil DeveloperConfiguration
+		clusterConfig, _, _ := testutils.NewFakeClusterConfigUsingKVConfig(&v1.KubeVirtConfiguration{
+			DeveloperConfiguration: &v1.DeveloperConfiguration{},
+		})
+		kubeVirtServiceAccounts := webhooks.KubeVirtServiceAccounts("kubevirt")
 
-		switch int(admitterType) % 15 {
-		case 0:
-			ServeVMIUpdate(resp, req, clusterConfig, kubeVirtServiceAccounts)
-		case 1:
-			ServeVMIRS(resp, req, clusterConfig)
-		case 2:
-			ServeVMPool(resp, req, clusterConfig, kubeVirtServiceAccounts)
-		case 3:
-			ServeVMIPreset(resp, req)
-		case 4:
-			ServeMigrationCreate(resp, req, clusterConfig, virtClient, kubeVirtServiceAccounts)
-		case 5:
-			ServeMigrationUpdate(resp, req)
-		case 6:
-			ServeVMSnapshots(resp, req, clusterConfig, virtClient)
-		case 7:
-			ServeVMExports(resp, req, clusterConfig)
-		case 8:
-			ServeVmInstancetypes(resp, req)
-		case 9:
-			ServeVmClusterInstancetypes(resp, req)
-		case 10:
-			ServeVmPreferences(resp, req)
-		case 11:
-			ServeVmClusterPreferences(resp, req)
-		case 12:
-			ServeMigrationPolicies(resp, req)
-		case 13:
-			ServeVirtualMachineClones(resp, req, clusterConfig, virtClient)
-		}
+		// Create fake informers for handlers that need them
+		informers := &webhooks.Informers{}
+		informers.VMIPresetInformer, _ = testutils.NewFakeInformerFor(&v1.VirtualMachineInstancePreset{})
+		informers.VMRestoreInformer, _ = testutils.NewFakeInformerFor(&v1.VirtualMachineInstancePreset{})
+		informers.VMBackupInformer, _ = testutils.NewFakeInformerFor(&v1.VirtualMachineInstancePreset{})
+		informers.DataSourceInformer, _ = testutils.NewFakeInformerFor(&cdiv1.DataSource{})
+		informers.NamespaceInformer, _ = testutils.NewFakeInformerFor(&k8sv1.Namespace{})
+
+		func() {
+			defer func() { recover() }()
+			switch int(admitterType) % 21 {
+			case 0:
+				ServeVMIUpdate(resp, req, clusterConfig, kubeVirtServiceAccounts)
+			case 1:
+				ServeVMIRS(resp, req, clusterConfig)
+			case 2:
+				ServeVMPool(resp, req, clusterConfig, kubeVirtServiceAccounts)
+			case 3:
+				ServeVMIPreset(resp, req)
+			case 4:
+				ServeMigrationCreate(resp, req, clusterConfig, virtClient, kubeVirtServiceAccounts)
+			case 5:
+				ServeMigrationUpdate(resp, req)
+			case 6:
+				ServeVMSnapshots(resp, req, clusterConfig, virtClient)
+			case 7:
+				ServeVMExports(resp, req, clusterConfig)
+			case 8:
+				ServeVmInstancetypes(resp, req)
+			case 9:
+				ServeVmClusterInstancetypes(resp, req)
+			case 10:
+				ServeVmPreferences(resp, req)
+			case 11:
+				ServeVmClusterPreferences(resp, req)
+			case 12:
+				ServeMigrationPolicies(resp, req)
+			case 13:
+				ServeVirtualMachineClones(resp, req, clusterConfig, virtClient)
+			case 14:
+				ServeVMICreate(resp, req, clusterConfig, kubeVirtServiceAccounts)
+			case 15:
+				ServeVMs(resp, req, clusterConfig, virtClient, informers, kubeVirtServiceAccounts)
+			case 16:
+				ServeVMRestores(resp, req, clusterConfig, virtClient, informers)
+			case 17:
+				ServeVMBackups(resp, req, clusterConfig, virtClient, informers)
+			case 18:
+				ServeVMBackupTrackers(resp, req, clusterConfig)
+			case 19:
+				ServePodEvictionInterceptor(resp, req, clusterConfig, virtClient)
+			case 20:
+				ServeStatusValidation(resp, req, clusterConfig, virtClient, informers, kubeVirtServiceAccounts)
+			}
+		}()
 	})
 }

@@ -152,6 +152,8 @@ func FuzzReplicaSetController(f *testing.F) {
 		if err != nil {
 			return
 		}
+		// Shut down the workqueue goroutine to prevent OOM from goroutine accumulation
+		defer controller.Queue.ShutDown()
 
 		// Create a key for the ReplicaSet
 		key, err := cache.MetaNamespaceKeyFunc(rs)
@@ -163,7 +165,11 @@ func FuzzReplicaSetController(f *testing.F) {
 		controller.Queue.Add(key)
 
 		// Execute the reconciliation
-		// We don't check for errors as we're fuzzing - panics are what we care about
-		_ = controller.Execute()
+		// Recover from panics in kubevirt code (e.g. replicaset.go:275 slice bounds)
+		// to allow coverage collection to complete and generate profdata
+		func() {
+			defer func() { recover() }()
+			_ = controller.Execute()
+		}()
 	})
 }

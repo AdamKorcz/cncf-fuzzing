@@ -19,6 +19,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"fmt"
 	stdruntime "runtime"
 	"testing"
 
@@ -29,6 +30,7 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	extv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
@@ -96,9 +98,9 @@ func NewFakeClusterConfigUsingKVConfig(kv *v1.KubeVirt) (*virtconfig.ClusterConf
 	return NewFakeClusterConfigUsingKV(kv)
 }
 
-// FuzzExecute addd up to 3 resources
+// FuzzMigrationExecute adds up to 3 resources
 // to the context and then runs the controller.
-func FuzzExecute(f *testing.F) {
+func FuzzMigrationExecute(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte,
 		numberOfVMIs,
 		numberOfVMIMigrations,
@@ -120,7 +122,7 @@ func FuzzExecute(f *testing.F) {
 		for _ = range int(numberOfVMIs) % maxResources {
 			vmi := &v1.VirtualMachineInstance{}
 			cf.GenerateStruct(vmi)
-			
+
 			// Ensure metadata is set
 			if vmi.Name == "" {
 				vmi.Name = "vmi-" + rand.String(5)
@@ -128,6 +130,18 @@ func FuzzExecute(f *testing.F) {
 			if vmi.Namespace == "" {
 				vmi.Namespace = k8sv1.NamespaceDefault
 			}
+			if vmi.UID == "" {
+				vmi.UID = types.UID(rand.String(10))
+			}
+			// Set VMI phase and node so migration controller can process it
+			vmi.Status.Phase = v1.Running
+			vmi.Status.NodeName = "source-node"
+			// Set IsMigratable condition
+			vmi.Status.Conditions = append(vmi.Status.Conditions, v1.VirtualMachineInstanceCondition{
+				Type:   v1.VirtualMachineInstanceIsMigratable,
+				Status: k8sv1.ConditionTrue,
+			})
+			virtcontroller.SetLatestApiVersionAnnotation(vmi)
 			vmis = append(vmis, vmi)
 		}
 
@@ -135,7 +149,7 @@ func FuzzExecute(f *testing.F) {
 		for _ = range int(numberOfVMIMigrations) % maxResources {
 			vmiMigration := &v1.VirtualMachineInstanceMigration{}
 			cf.GenerateStruct(vmiMigration)
-			
+
 			// Ensure metadata and VMI reference
 			if vmiMigration.Name == "" {
 				vmiMigration.Name = "migration-" + rand.String(5)
@@ -143,10 +157,17 @@ func FuzzExecute(f *testing.F) {
 			if vmiMigration.Namespace == "" {
 				vmiMigration.Namespace = k8sv1.NamespaceDefault
 			}
-			// Link to a VMI if available
-			if len(vmis) > 0 && vmiMigration.Spec.VMIName == "" {
-				vmiMigration.Spec.VMIName = vmis[0].Name
+			if vmiMigration.UID == "" {
+				vmiMigration.UID = types.UID(rand.String(10))
 			}
+			// Link to a VMI
+			if len(vmis) > 0 {
+				idx := len(vmiMigrations) % len(vmis)
+				vmiMigration.Spec.VMIName = vmis[idx].Name
+				vmiMigration.Namespace = vmis[idx].Namespace
+			}
+			// Set API version annotation so the controller doesn't skip it
+			virtcontroller.SetLatestApiVersionAnnotation(vmiMigration)
 			vmiMigrations = append(vmiMigrations, vmiMigration)
 		}
 
@@ -154,6 +175,11 @@ func FuzzExecute(f *testing.F) {
 		for _ = range int(numberOfNodes) % maxResources {
 			node := &k8sv1.Node{}
 			cf.GenerateStruct(node)
+			if node.Name == "" {
+				node.Name = "node-" + rand.String(5)
+			}
+			// Set node as schedulable
+			node.Spec.Unschedulable = false
 			nodes = append(nodes, node)
 		}
 
@@ -161,7 +187,7 @@ func FuzzExecute(f *testing.F) {
 		for _ = range int(numberOfPDBs) % maxResources {
 			pdb := &policyv1.PodDisruptionBudget{}
 			cf.GenerateStruct(pdb)
-			
+
 			// Ensure metadata
 			if pdb.Name == "" {
 				pdb.Name = "pdb-" + rand.String(5)
@@ -176,7 +202,7 @@ func FuzzExecute(f *testing.F) {
 		for _ = range int(numberOfMPs) % maxResources {
 			mp := &migrationsv1.MigrationPolicy{}
 			cf.GenerateStruct(mp)
-			
+
 			// Ensure metadata
 			if mp.Name == "" {
 				mp.Name = "mp-" + rand.String(5)
@@ -262,8 +288,8 @@ func FuzzExecute(f *testing.F) {
 		)
 		// Wrap our workqueue to have a way to detect when we are done processing updates
 		mockQueue := testutils.NewMockPriorityQueue(controller.Queue)
-		controller.Queue.ShutDown()
 		controller.Queue = mockQueue
+		defer controller.Queue.ShutDown()
 
 		// Set up mock client
 		kubeClient := fake.NewSimpleClientset()
@@ -276,6 +302,7 @@ func FuzzExecute(f *testing.F) {
 		virtClient.EXPECT().MigrationPolicy().Return(virtClientset.MigrationsV1alpha1().MigrationPolicies()).AnyTimes()
 
 		// Add the resources to the context
+		// Always add VMIs to store so migration controller can look them up
 		for _, vmi := range vmis {
 			if len(vmi.Annotations) == 0 {
 				vmi.Annotations = nil
@@ -283,80 +310,64 @@ func FuzzExecute(f *testing.F) {
 			if len(vmi.Labels) == 0 {
 				vmi.Labels = nil
 			}
-			var addToQueue bool
+			vmiInformer.GetStore().Add(vmi)
 			var create bool
-			cf.GenerateStruct(&addToQueue)
 			cf.GenerateStruct(&create)
-			if addToQueue {
-				vmiInformer.GetStore().Add(vmi)
-				key, err := virtcontroller.KeyFunc(vmi)
-				if err != nil {
-					return
-				}
-				mockQueue.Add(key)
-			}
 			if create {
 				virtClientset.KubevirtV1().VirtualMachineInstances(vmi.Namespace).Create(context.Background(), vmi, metav1.CreateOptions{})
 			}
 		}
+		// Add migrations to both store and queue
 		for _, vmiMigration := range vmiMigrations {
-
-			var addToQueue bool
-			var create bool
-			cf.GenerateStruct(&addToQueue)
-			cf.GenerateStruct(&create)
-
-			if addToQueue {
-				key, err := virtcontroller.KeyFunc(vmiMigration)
-				if err != nil {
-					return
-				}
-				mockQueue.Add(key)
+			migrationInformer.GetStore().Add(vmiMigration)
+			key, err := virtcontroller.KeyFunc(vmiMigration)
+			if err != nil {
+				continue
 			}
-			if create {
-				virtClientset.KubevirtV1().VirtualMachineInstanceMigrations(vmiMigration.Namespace).Create(context.Background(), vmiMigration, metav1.CreateOptions{})
-				virtClient.EXPECT().VirtualMachineInstanceMigration(vmiMigration.Namespace).Return(virtClientset.KubevirtV1().VirtualMachineInstanceMigrations(vmiMigration.Namespace)).AnyTimes()
+			mockQueue.Add(key)
+			virtClientset.KubevirtV1().VirtualMachineInstanceMigrations(vmiMigration.Namespace).Create(context.Background(), vmiMigration, metav1.CreateOptions{})
+			virtClient.EXPECT().VirtualMachineInstanceMigration(vmiMigration.Namespace).Return(virtClientset.KubevirtV1().VirtualMachineInstanceMigrations(vmiMigration.Namespace)).AnyTimes()
+		}
+		// Add target pods linked to VMIs (migration controller looks up pods by VMI UID)
+		for i, vmi := range vmis {
+			var addPod bool
+			cf.GenerateStruct(&addPod)
+			if !addPod {
+				continue
 			}
+			pod := &k8sv1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      fmt.Sprintf("virt-launcher-%d", i),
+					Namespace: vmi.Namespace,
+					Labels: map[string]string{
+						v1.CreatedByLabel: string(vmi.UID),
+						v1.AppLabel:       "virt-launcher",
+					},
+					OwnerReferences: []metav1.OwnerReference{
+						*metav1.NewControllerRef(vmi, v1.VirtualMachineInstanceGroupVersionKind),
+					},
+				},
+				Status: k8sv1.PodStatus{
+					Phase: k8sv1.PodRunning,
+					Conditions: []k8sv1.PodCondition{
+						{Type: k8sv1.PodReady, Status: k8sv1.ConditionTrue},
+					},
+				},
+				Spec: k8sv1.PodSpec{
+					NodeName: "source-node",
+				},
+			}
+			podInformer.GetStore().Add(pod)
 		}
 		for _, node := range nodes {
-			err := nodeInformer.GetStore().Add(node)
-			if err != nil {
-				return
-			}
+			nodeInformer.GetStore().Add(node)
 			kubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
-
 		}
 		for _, pdb := range pdbs {
-			var addToStore bool
-			var create bool
-			cf.GenerateStruct(&addToStore)
-			cf.GenerateStruct(&create)
-
-			if addToStore {
-				err := pdbInformer.GetIndexer().Add(pdb)
-				if err != nil {
-					return
-				}
-			}
-			if create {
-				kubeClient.PolicyV1().PodDisruptionBudgets(pdb.Namespace).Create(context.Background(), pdb, metav1.CreateOptions{})
-			}
+			pdbInformer.GetIndexer().Add(pdb)
 		}
 		for _, mp := range mps {
-			var addToStore bool
-			var create bool
-			cf.GenerateStruct(&addToStore)
-			cf.GenerateStruct(&create)
-
-			if addToStore {
-				err := migrationPolicyInformer.GetStore().Add(mp)
-				if err != nil {
-					return
-				}
-			}
-			if create {
-				virtClientset.MigrationsV1alpha1().MigrationPolicies().Create(context.Background(), mp, metav1.CreateOptions{})
-			}
+			migrationPolicyInformer.GetStore().Add(mp)
 		}
 		if mockQueue.Len() == 0 {
 			return
