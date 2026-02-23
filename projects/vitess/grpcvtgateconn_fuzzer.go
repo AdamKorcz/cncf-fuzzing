@@ -112,7 +112,7 @@ func FuzzGrpcvtgateconn(data []byte) int {
 	for i := 0; i < len(data); i = i + chunkSize {
 		from := i           //lower
 		to := i + chunkSize //upper
-		_, _ = session.Execute(ctx, string(data[from:to]), nil)
+		_, _ = session.Execute(ctx, string(data[from:to]), nil, false)
 	}
 	return 1
 }

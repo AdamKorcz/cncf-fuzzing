@@ -42,7 +42,7 @@ func FuzzNormalizer(data []byte) int {
 		return -1
 	}
 	bv := make(map[string]*querypb.BindVariable)
-	sqlparser.Normalize(stmt, sqlparser.NewReservedVars("bv", reservedVars), bv)
+	sqlparser.Normalize(stmt, sqlparser.NewReservedVars("bv", reservedVars), bv, false, "", 0, "", nil, nil, nil)
 	return 1
 }
 
